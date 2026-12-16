@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"io"
 	"net"
 	"net/netip"
 	"runtime"
@@ -68,6 +69,42 @@ func TestSendConnDetectGSOFailure(t *testing.T) {
 	)
 	require.NoError(t, c.Write([]byte("foobar"), 4, protocol.ECNCE))
 	require.False(t, c.capabilities().GSO)
+}
+
+func TestVirtualBatchDoesNotRetry(t *testing.T) {
+	for _, test := range []struct {
+		accepted int
+		err      error
+		want     error
+	}{
+		{7, nil, nil},
+		{4, nil, io.ErrShortWrite},
+		{4, errGSO, errGSO},
+		{4, errNotPermitted, errNotPermitted},
+		{7, io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		pc := NewMockRawConn(gomock.NewController(t))
+		pc.EXPECT().LocalAddr()
+		pc.EXPECT().Capabilities().Return(udp.Capabilities{})
+		addr := &net.UDPAddr{Port: 5555}
+		calls := 0
+		v := &virtualConn{Conn: pc, writeBatch: func(b []byte, remote net.Addr, stride uint16) (int, error) {
+			calls++
+			require.Equal(t, addr, remote)
+			require.EqualValues(t, 4, stride)
+			require.Equal(t, []byte("abcdefg"), b)
+			require.Equal(t, len(b), cap(b))
+			return test.accepted, test.err
+		}}
+		c := newSendConn(v, &net.UDPAddr{Port: 1234}, udp.PacketInfo{}, utils.DefaultLogger)
+		require.Same(t, v, virtualBatch(c))
+		require.False(t, c.capabilities().GSO)
+		c.ChangeRemoteAddr(addr, udp.PacketInfo{})
+		require.ErrorIs(t, c.Write([]byte("abcdefg-extra")[:7], 4, protocol.ECNUnsupported), test.want)
+		require.Equal(t, 1, calls)
+		pc.EXPECT().WritePacket([]byte("ack"), addr, gomock.Any(), uint16(0), protocol.ECNUnsupported).Return(3, nil)
+		require.NoError(t, c.Write([]byte("ack"), 0, protocol.ECNUnsupported))
+	}
 }
 
 func TestSendConnSendmsgFailures(t *testing.T) {

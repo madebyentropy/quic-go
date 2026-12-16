@@ -159,5 +159,11 @@ func (c *basicConn) WritePacket(b []byte, addr net.Addr, _ []byte, gsoSize uint1
 
 func (c *basicConn) Capabilities() Capabilities { return Capabilities{DF: c.supportsDF} }
 
+// IsBasic reports whether the connection uses plain PacketConn reads and writes.
+func IsBasic(c Conn) bool {
+	_, ok := c.(*basicConn)
+	return ok
+}
+
 // only print warnings about the UDP receive buffer size once
 var setBufferWarningOnce sync.Once

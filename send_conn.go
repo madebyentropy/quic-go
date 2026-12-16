@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"io"
 	"net"
 	"sync/atomic"
 
@@ -19,6 +20,19 @@ type sendConn interface {
 	ChangeRemoteAddr(addr net.Addr, info udp.PacketInfo)
 
 	capabilities() udp.Capabilities
+}
+
+type virtualConn struct {
+	udp.Conn
+	writeBatch func([]byte, net.Addr, uint16) (int, error)
+}
+
+func virtualBatch(c sendConn) *virtualConn {
+	if sc, ok := c.(*sconn); ok {
+		v, _ := sc.Conn.(*virtualConn)
+		return v
+	}
+	return nil
 }
 
 type remoteAddrInfo struct {
@@ -72,6 +86,18 @@ func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.
 
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	ai := c.remoteAddrInfo.Load()
+	if gsoSize != 0 {
+		if v, ok := c.Conn.(*virtualConn); ok {
+			// a virtual writer may already have committed a prefix. neither
+			// the first-send retry nor the kernel GSO fallback is safe here.
+			c.wroteFirstPacket = true
+			n, err := v.writeBatch(p[:len(p):len(p)], ai.addr, gsoSize)
+			if err == nil && n != len(p) {
+				return io.ErrShortWrite
+			}
+			return err
+		}
+	}
 	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
 	if err != nil && udp.IsGSOError(err) {
 		// disable GSO for future calls

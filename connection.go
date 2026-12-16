@@ -2685,7 +2685,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		return nil
 	}
 
-	if c.conn.capabilities().GSO {
+	if c.conn.capabilities().GSO || virtualBatch(c.conn) != nil {
 		return c.sendPacketsWithGSO(now)
 	}
 	return c.sendPacketsWithoutGSO(now)

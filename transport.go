@@ -82,9 +82,17 @@ type Transport struct {
 	// ReadOwnedPackets optionally replaces reads from Conn for virtual transports.
 	// It must observe Conn's read deadline, return at least one packet or an
 	// error, and not retain the destination slice. The first n packets transfer
-	// to the transport even when the read also returns an error. Writes and
-	// deadlines still use Conn. No IP information or ECN marks are inferred.
+	// to the transport even when the read also returns an error. Deadlines
+	// still use Conn. No IP information or ECN marks are inferred.
 	ReadOwnedPackets func([]OwnedPacket) (int, error)
+
+	// WritePacketBatch optionally accepts ready 1-RTT packets on a virtual
+	// PacketConn without socket control messages. Each packet is stride bytes
+	// except for a possibly shorter last packet. Other writes still use Conn.
+	// The callback must observe Conn's write deadline and must not retain data.
+	// Return the number of bytes accepted and an error for any short write.
+	// A failed batch is never retried as individual writes.
+	WritePacketBatch func(data []byte, addr net.Addr, stride uint16) (int, error)
 
 	// The length of the connection ID in bytes.
 	// It can be any value between 1 and 20.
@@ -401,6 +409,9 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 			return
 		}
 
+		if t.WritePacketBatch != nil && udp.IsBasic(conn) {
+			conn = &virtualConn{Conn: conn, writeBatch: t.WritePacketBatch}
+		}
 		t.logger = utils.DefaultLogger // TODO: make this configurable
 		t.conn = conn
 		t.handlers = make(map[protocol.ConnectionID]packetHandler)
