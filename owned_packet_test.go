@@ -39,7 +39,7 @@ func ownedTransport(tc *testConnection) *Transport {
 }
 
 func TestOwnedPacketUnpack(t *testing.T) {
-	for _, mode := range []string{"success", "drop", "fatal", "early"} {
+	for _, mode := range []string{"success", "duplicate", "drop", "fatal", "early"} {
 		t.Run(mode, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			unpacker := NewMockUnpacker(ctrl)
@@ -48,6 +48,9 @@ func TestOwnedPacketUnpack(t *testing.T) {
 				opts = append(opts, connectionOptHandshakeConfirmed())
 			}
 			tc := newServerTestConnection(t, ctrl, nil, false, opts...)
+			if mode == "duplicate" {
+				require.NoError(t, tc.receivedPacketHandler().ReceivedPacket(42, protocol.ECNNon, protocol.Encryption1RTT, monotime.Now(), true))
+			}
 			tr := ownedTransport(tc)
 			packet := ownedShortHeader(t, tc)
 			owner := packet.Owner.(*testPacketOwner)
@@ -103,8 +106,16 @@ func TestOwnedPacketShutdown(t *testing.T) {
 	}
 	require.Zero(t, owners[0].releases)
 	require.Equal(t, 1, owners[len(owners)-1].releases)
-	tc.conn.receivedPackets.SwapActive(&pathReceiver{Conn: tc.conn.Conn, id: 1})
+	next := &pathReceiver{Conn: tc.conn.Conn, id: 1}
+	tc.conn.receivedPackets.SwapActive(next)
+	tr.handlers[tc.srcConnID] = next
+	active := ownedShortHeader(t, tc)
+	tr.handleOwnedPacket(active)
+	require.Zero(t, active.Owner.(*testPacketOwner).releases)
+	require.Zero(t, owners[0].releases)
 	tc.conn.receivedPackets.Clear()
+	tc.conn.receivedPackets.Clear()
+	require.Equal(t, 1, active.Owner.(*testPacketOwner).releases)
 	for _, o := range owners {
 		require.Equal(t, 1, o.releases)
 	}
@@ -112,6 +123,60 @@ func TestOwnedPacketShutdown(t *testing.T) {
 	tr.handleOwnedPacket(late)
 	require.Equal(t, 1, late.Owner.(*testPacketOwner).releases)
 	require.True(t, tc.conn.receivedPackets.Empty())
+}
+
+func TestOwnedPacketOtherTraffic(t *testing.T) {
+	tc := newServerTestConnection(t, nil, nil, false)
+	tr := ownedTransport(tc)
+	tr.nonQUICPackets = make(chan receivedPacket, 1)
+	tr.readingNonQUICPackets.Store(true)
+	delete(tr.handlers, tc.srcConnID)
+	nonQUIC := []byte{0x01, 0x03, 0x05}
+	want := bytes.Clone(nonQUIC)
+	unknown := ownedShortHeader(t, tc)
+	owners := []*testPacketOwner{
+		{data: nonQUIC},
+		unknown.Owner.(*testPacketOwner),
+		{},
+		{data: make([]byte, protocol.MaxPacketBufferSize+1)},
+	}
+	tr.ReadOwnedPackets = func(dst []OwnedPacket) (int, error) {
+		for i, owner := range owners {
+			dst[i] = OwnedPacket{Data: owner.data, RemoteAddr: tc.remoteAddr, Owner: owner}
+		}
+		return len(owners), nil
+	}
+	buf := make([]OwnedPacket, len(owners))
+	require.NoError(t, tr.readOwnedBatch(buf))
+	for i, owner := range owners {
+		require.Equal(t, 1, owner.releases)
+		require.Zero(t, buf[i])
+	}
+	require.True(t, tc.conn.receivedPackets.Empty())
+	require.Len(t, tr.nonQUICPackets, 1)
+	p := <-tr.nonQUICPackets
+	require.Nil(t, p.owner)
+	require.Equal(t, want, p.data)
+	p.buffer.Release()
+}
+
+func TestOwnedPacketInvalidCount(t *testing.T) {
+	for _, n := range []int{-1, 0, 3} {
+		var tr Transport
+		b := make([]OwnedPacket, 2)
+		var owners [2]testPacketOwner
+		tr.ReadOwnedPackets = func(dst []OwnedPacket) (int, error) {
+			for i := range owners {
+				dst[i].Owner = &owners[i]
+			}
+			return n, nil
+		}
+		require.ErrorIs(t, tr.readOwnedBatch(b), errOwnedPacket)
+		for i := range owners {
+			require.Equal(t, 1, owners[i].releases)
+			require.Zero(t, b[i])
+		}
+	}
 }
 
 func TestOwnedPacketLongHeaderAndInvalidBatch(t *testing.T) {
