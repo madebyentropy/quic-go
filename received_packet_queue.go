@@ -20,6 +20,7 @@ type sidePacket struct {
 // The side queue is only used by clients that probe or migrate to new paths.
 type receivedPacketQueue struct {
 	mx     sync.Mutex
+	closed bool
 	active *pathReceiver
 	main   ringbuffer.RingBuffer[receivedPacket]
 	side   ringbuffer.RingBuffer[sidePacket] // only allocated once a packet is received on a different Transport
@@ -38,6 +39,9 @@ func (q *receivedPacketQueue) Push(p receivedPacket, source *pathReceiver) bool 
 	q.mx.Lock()
 	defer q.mx.Unlock()
 
+	if q.closed {
+		return false
+	}
 	if source == q.active {
 		if q.main.Len() >= protocol.MaxConnUnprocessedPackets {
 			return false
@@ -102,19 +106,26 @@ func (q *receivedPacketQueue) SwapActive(active *pathReceiver) (prev *pathReceiv
 	return prev
 }
 
-// Clear drops all queued packets.
+// Clear drops all queued packets and fences late deliveries from a
+// transport that looked up the receiver before it was unregistered.
 func (q *receivedPacketQueue) Clear() {
 	q.mx.Lock()
 	defer q.mx.Unlock()
 
+	q.closed = true
 	for !q.main.Empty() {
-		p := q.main.PopFront()
-		p.buffer.Decrement()
-		p.buffer.MaybeRelease()
+		q.main.PopFront().discard()
 	}
 	for !q.side.Empty() {
-		p := q.side.PopFront()
-		p.buffer.Decrement()
-		p.buffer.MaybeRelease()
+		q.side.PopFront().discard()
 	}
+}
+
+func (p receivedPacket) discard() {
+	if p.owner != nil {
+		p.owner.Release()
+		return
+	}
+	p.buffer.Decrement()
+	p.buffer.MaybeRelease()
 }

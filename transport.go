@@ -79,6 +79,13 @@ type Transport struct {
 	// [OOBCapablePacketConn.WriteMsgUDP] on the connection.
 	Conn net.PacketConn
 
+	// ReadOwnedPackets optionally replaces reads from Conn for virtual transports.
+	// It must observe Conn's read deadline, return at least one packet or an
+	// error, and not retain the destination slice. The first n packets transfer
+	// to the transport even when the read also returns an error. Writes and
+	// deadlines still use Conn. No IP information or ECN marks are inferred.
+	ReadOwnedPackets func([]OwnedPacket) (int, error)
+
 	// The length of the connection ID in bytes.
 	// It can be any value between 1 and 20.
 	// Due to the increased risk of collisions, it is not recommended to use connection IDs shorter than 4 bytes.
@@ -530,8 +537,31 @@ func (t *Transport) close(e error) {
 }
 
 func (t *Transport) listen(conn udp.Conn) {
+	var batch []OwnedPacket
+	if t.ReadOwnedPackets != nil {
+		batch = make([]OwnedPacket, 8)
+	}
 	for {
-		p, err := conn.ReadPacket()
+		var err error
+		if batch != nil {
+			err = t.readOwnedBatch(batch)
+		} else {
+			var p udp.Packet
+			p, err = conn.ReadPacket()
+			if err == nil {
+				t.handlePacket(receivedPacket{
+					buffer:     p.Buffer,
+					remoteAddr: p.RemoteAddr,
+					rcvTime:    p.RcvTime,
+					data:       p.Data,
+					ecn:        p.ECN,
+					info:       p.Info,
+				})
+			}
+		}
+		if err == nil {
+			continue
+		}
 		//nolint:staticcheck // SA1019 ignore this!
 		// TODO: This code is used to ignore wsa errors on Windows.
 		// Since net.Error.Temporary is deprecated as of Go 1.18, we should find a better solution.
@@ -546,22 +576,12 @@ func (t *Transport) listen(conn udp.Conn) {
 			t.logger.Debugf("Temporary error reading from conn: %w", err)
 			continue
 		}
-		if err != nil {
-			// Windows returns an error when receiving a UDP datagram that doesn't fit into the provided buffer.
-			if udp.IsRecvMsgSizeErr(err) {
-				continue
-			}
-			t.close(err)
-			return
+		// Windows returns an error when receiving a UDP datagram that doesn't fit into the provided buffer.
+		if udp.IsRecvMsgSizeErr(err) {
+			continue
 		}
-		t.handlePacket(receivedPacket{
-			buffer:     p.Buffer,
-			remoteAddr: p.RemoteAddr,
-			rcvTime:    p.RcvTime,
-			data:       p.Data,
-			ecn:        p.ECN,
-			info:       p.Info,
-		})
+		t.close(err)
+		return
 	}
 }
 

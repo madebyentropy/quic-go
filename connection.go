@@ -48,6 +48,7 @@ type cryptoStreamHandler interface {
 
 type receivedPacket struct {
 	buffer *udp.PacketBuffer
+	owner  interface{ Release() } // instead of buffer for a single owned short-header packet
 
 	remoteAddr net.Addr
 	rcvTime    monotime.Time
@@ -1024,6 +1025,11 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 			return wasProcessed, nil
 		}
 
+		// before the handshake completes, the packet might need to be
+		// retained for later decryption. use ordinary QUIC storage for that.
+		if p.owner != nil && !c.handshakeComplete {
+			p.copyOwned()
+		}
 		var datagramPayloadChecksum qlog.DatagramPayloadChecksum
 		if c.qlogger != nil && wire.IsLongHeaderPacket(p.data[0]) {
 			datagramPayloadChecksum = qlog.CalculateDatagramPayloadChecksum(p.data)
@@ -1169,7 +1175,9 @@ func (c *Conn) handleOnePacket(
 		}
 	}
 
-	p.buffer.MaybeRelease()
+	if p.owner == nil {
+		p.buffer.MaybeRelease()
+	}
 	c.blocked = blockModeNone
 	return wasProcessed, nil
 }
@@ -1184,7 +1192,9 @@ func (c *Conn) handleShortHeaderPacket(
 
 	defer func() {
 		// Put back the packet buffer if the packet wasn't queued for later decryption.
-		if !wasQueued {
+		if p.owner != nil {
+			p.owner.Release()
+		} else if !wasQueued {
 			p.buffer.Decrement()
 		}
 	}()
@@ -2061,6 +2071,9 @@ func (c *Conn) queuePacket(p receivedPacket, source *pathReceiver) {
 				DatagramPayloadChecksum: datagramPayloadChecksum,
 				Trigger:                 qlog.PacketDropDOSPrevention,
 			})
+		}
+		if p.owner != nil {
+			p.owner.Release()
 		}
 		return
 	}
