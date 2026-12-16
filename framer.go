@@ -97,6 +97,12 @@ func newFramer(connFlowController *connectionFlowController) *framer {
 	}
 }
 
+func (f *framer) hasPathResponse() bool {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+	return len(f.pathResponses) != 0
+}
+
 func (f *framer) HasData() bool {
 	f.controlFrameMutex.Lock()
 	hasControlFrames := len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0

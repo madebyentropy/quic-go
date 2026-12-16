@@ -181,6 +181,14 @@ type Config struct {
 	// a "message too long" error at that size fails the handshake instead.
 	// Values below 1200 are invalid.
 	InitialPacketSize uint16
+	// Preferred1RTTPacketSize optionally limits ordinary packets after handshake
+	// confirmation, including QUIC headers and authentication overhead. It is
+	// sampled once per write (once per GSO batch) on the connection run loop.
+	// It must return promptly and must not call into the connection or streams.
+	// Values below 1000 or above the current maximum are ignored, as is this
+	// preference when EnableDatagrams is set. It does not change the path MTU:
+	// the underlying transport must still support at least 1200 bytes.
+	Preferred1RTTPacketSize func() uint16
 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
 	// This allows the sending of QUIC packets that fully utilize the available MTU of the path.
 	// Path MTU discovery is only available on systems that allow setting of the Don't Fragment (DF) bit.

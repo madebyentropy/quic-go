@@ -2345,6 +2345,81 @@ func TestConnectionACKTimer(t *testing.T) {
 	})
 }
 
+func TestPreferredPacketSizeBounds(t *testing.T) {
+	var size uint16
+	conf := &Config{InitialPacketSize: 1200, Preferred1RTTPacketSize: func() uint16 { return size }}
+	tc := newServerTestConnection(t, nil, conf.Clone(), false, connectionOptHandshakeConfirmed())
+	for _, n := range []uint16{0, 999, 1201, 65535, 1000, 1100, 1200} {
+		size = n
+		want := n
+		if n < 1000 || n > 1200 {
+			want = 1200
+		}
+		require.EqualValues(t, want, tc.conn.preferredPacketSize())
+		require.EqualValues(t, 1200, tc.conn.maxPacketSize())
+	}
+	size = 1000
+	tc.conn.framer.QueueControlFrame(&wire.PathResponseFrame{})
+	require.EqualValues(t, 1200, tc.conn.preferredPacketSize())
+	conf.EnableDatagrams = true
+	dg := newServerTestConnection(t, nil, conf, true, connectionOptHandshakeConfirmed())
+	require.EqualValues(t, 1200, dg.conn.preferredPacketSize())
+}
+
+func TestPreferredPacketSizeAcrossWrites(t *testing.T) {
+	for _, gso := range []bool{false, true} {
+		t.Run(fmt.Sprintf("GSO=%t", gso), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sph := mockackhandler.NewMockSentPacketHandler(ctrl)
+			sender := NewMockSender(ctrl)
+			size := uint16(1000)
+			conf := &Config{
+				InitialPacketSize:       1200,
+				DisablePathMTUDiscovery: true,
+				Preferred1RTTPacketSize: func() uint16 { return size },
+			}
+			tc := newServerTestConnection(t, ctrl, conf, gso, connectionOptHandshakeConfirmed(),
+				connectionOptSentPacketHandler(sph), connectionOptSender(sender))
+			sph.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendAny).AnyTimes()
+			sph.EXPECT().ECNMode(true).Return(protocol.ECT1).AnyTimes()
+			sender.EXPECT().WouldBlock().Return(false).AnyTimes()
+			// change the preference after packing the first packet. the tail
+			// must still use the first stride until the next GSO write.
+			var calls []any
+			for i, length := range []int{1000, 357, 1200} {
+				budget := protocol.ByteCount(1200)
+				if i == 0 || i == 1 && gso {
+					budget = 1000
+				}
+				pn := protocol.PacketNumber(i)
+				calls = append(calls,
+					tc.packer.EXPECT().AppendPacket(gomock.Any(), budget, gomock.Any(), gomock.Any()).DoAndReturn(
+						func(b *udp.PacketBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
+							size = 1200
+							b.Data = append(b.Data, make([]byte, length)...)
+							return shortHeaderPacket{PacketNumber: pn, Length: protocol.ByteCount(length)}, nil
+						}),
+					sph.EXPECT().SentPacket(gomock.Any(), pn, gomock.Any(), gomock.Any(), gomock.Any(),
+						protocol.Encryption1RTT, protocol.ECT1, protocol.ByteCount(length), false, false))
+			}
+			calls = append(calls, tc.packer.EXPECT().AppendPacket(gomock.Any(), protocol.ByteCount(1200), gomock.Any(), gomock.Any()).Return(shortHeaderPacket{}, errNothingToPack))
+			gomock.InOrder(calls...)
+			write := func(n int, stride uint16) *MockSenderSendCall {
+				return sender.EXPECT().Send(gomock.Any(), stride, protocol.ECT1).Do(func(b *udp.PacketBuffer, _ uint16, _ protocol.ECN) {
+					require.Len(t, b.Data, n)
+					b.Release()
+				})
+			}
+			if gso {
+				gomock.InOrder(write(1357, 1000), write(1200, 1200))
+			} else {
+				gomock.InOrder(write(1000, 0), write(357, 0), write(1200, 0))
+			}
+			require.NoError(t, tc.conn.sendPackets(monotime.Now()))
+		})
+	}
+}
+
 // Send a GSO batch, until we have no more data to send.
 func TestConnectionGSOBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -2678,11 +2678,24 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	return c.sendPacketsWithoutGSO(now)
 }
 
+// Only ordinary short-header writes use this hint. DATAGRAM frames can't be
+// split and SendDatagram admits them against the real MTU. Preserve the normal
+// packing budget for path validation, including responses on the active path.
+func (c *Conn) preferredPacketSize() protocol.ByteCount {
+	limit := c.maxPacketSize()
+	if prefer := c.config.Preferred1RTTPacketSize; prefer != nil && !c.config.EnableDatagrams {
+		if n := protocol.ByteCount(prefer()); n >= 1000 && n < limit && !c.framer.hasPathResponse() {
+			return n
+		}
+	}
+	return limit
+}
+
 func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	for {
 		buf := udp.GetPacketBuffer()
 		ecn := c.sentPacketHandler.ECNMode(true)
-		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
+		if _, err := c.appendOneShortHeaderPacket(buf, c.preferredPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
 				buf.Release()
 				return nil
@@ -2715,7 +2728,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	buf := udp.GetLargePacketBuffer()
-	maxSize := c.maxPacketSize()
+	maxSize := c.preferredPacketSize()
 
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
@@ -2773,6 +2786,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 
 		ecn = nextECN
 		buf = udp.GetLargePacketBuffer()
+		maxSize = c.preferredPacketSize()
 	}
 }
 
