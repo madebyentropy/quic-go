@@ -54,6 +54,8 @@ const (
 	legacyResetStreamAtParameterID transportParameterID = 0x17f7586d2cb571
 	// https://datatracker.ietf.org/doc/draft-ietf-quic-ack-frequency/11/
 	minAckDelayParameterID transportParameterID = 0xff04de1b
+	// RFC 10069
+	initialMaxPathIDParameterID transportParameterID = 0x3e
 )
 
 // PreferredAddress is the value encoding in the preferred_address transport parameter
@@ -94,6 +96,7 @@ type TransportParameters struct {
 	MaxDatagramFrameSize protocol.ByteCount // RFC 9221
 	EnableResetStreamAt  bool               // https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/09/
 	MinAckDelay          *time.Duration
+	InitialMaxPathID     *protocol.PathID // nil means absent; zero offers multipath on path 0 only
 }
 
 // Unmarshal the transport parameters
@@ -120,6 +123,7 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 	p.MaxAckDelay = protocol.DefaultMaxAckDelay
 	p.MaxDatagramFrameSize = protocol.InvalidByteCount
 	p.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
+	p.InitialMaxPathID = nil
 
 	for len(b) > 0 {
 		paramIDInt, l, err := quicvarint.Parse(b)
@@ -150,7 +154,11 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 			maxDatagramFrameSizeParameterID,
 			ackDelayExponentParameterID,
 			activeConnectionIDLimitParameterID,
-			minAckDelayParameterID:
+			minAckDelayParameterID,
+			initialMaxPathIDParameterID:
+			if fromSessionTicket && paramID == initialMaxPathIDParameterID {
+				return errors.New("initial_max_path_id in session ticket")
+			}
 			if err := p.readNumericTransportParameter(b, paramID, int(paramLen)); err != nil {
 				return err
 			}
@@ -341,6 +349,12 @@ func (p *TransportParameters) readNumericTransportParameter(b []byte, paramID tr
 		p.ActiveConnectionIDLimit = val
 	case maxDatagramFrameSizeParameterID:
 		p.MaxDatagramFrameSize = protocol.ByteCount(val)
+	case initialMaxPathIDParameterID:
+		if val > math.MaxUint32 {
+			return fmt.Errorf("initial_max_path_id exceeds 2^32-1: %d", val)
+		}
+		id := protocol.PathID(val)
+		p.InitialMaxPathID = &id
 	case minAckDelayParameterID:
 		mad := time.Duration(val) * time.Microsecond
 		if mad < 0 {
@@ -463,6 +477,9 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	if p.MinAckDelay != nil {
 		b = p.marshalVarintParam(b, minAckDelayParameterID, uint64(*p.MinAckDelay/time.Microsecond))
 	}
+	if p.InitialMaxPathID != nil {
+		b = p.marshalVarintParam(b, initialMaxPathIDParameterID, uint64(*p.InitialMaxPathID))
+	}
 
 	if pers == protocol.PerspectiveClient && len(AdditionalTransportParametersClient) > 0 {
 		for k, v := range AdditionalTransportParametersClient {
@@ -494,6 +511,7 @@ func (p *TransportParameters) marshalVarintParam(b []byte, id transportParameter
 //   - max_idle_timeout
 //   - max_udp_payload_size
 //   - disable_active_migration
+//   - initial_max_path_id (RFC 10069, section 2.1)
 func (p *TransportParameters) MarshalForSessionTicket(b []byte) []byte {
 	b = quicvarint.Append(b, transportParameterMarshalingVersion)
 
@@ -593,6 +611,10 @@ func (p *TransportParameters) String() string {
 	if p.MinAckDelay != nil {
 		logString += ", MinAckDelay: %s"
 		logParams = append(logParams, *p.MinAckDelay)
+	}
+	if p.InitialMaxPathID != nil {
+		logString += ", InitialMaxPathID: %d"
+		logParams = append(logParams, *p.InitialMaxPathID)
 	}
 	logString += "}"
 	return fmt.Sprintf(logString, logParams...)

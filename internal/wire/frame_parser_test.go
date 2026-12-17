@@ -888,6 +888,14 @@ func FuzzFrames(f *testing.F) {
 		&StreamFrame{StreamID: 0x1337, Offset: 0xcafe, Data: []byte("foobar")},
 		&StreamFrame{Offset: quicvarint.Max, Data: []byte("foo")}, // exceeds maximum offset
 		&AckFrame{AckRanges: []AckRange{{Smallest: 1, Largest: 0x13}}},
+		&AckFrame{HasPathID: true, PathID: 2, AckRanges: []AckRange{{Smallest: 2, Largest: 4}}, ECT0: 1},
+		&PathAbandonFrame{PathID: 1, ErrorCode: 0x3e},
+		&PathStatusFrame{PathID: 1, Backup: true, SequenceNumber: 13},
+		&PathNewConnectionIDFrame{PathID: 2, NewConnectionIDFrame: NewConnectionIDFrame{ConnectionID: protocol.ParseConnectionID([]byte{1, 2, 3})}},
+		&PathRetireConnectionIDFrame{PathID: 1},
+		&MaxPathIDFrame{MaxPathID: 5},
+		&PathsBlockedFrame{MaxPathID: 3},
+		&PathCIDsBlockedFrame{PathID: 2, NextSequenceNumber: 3},
 		&AckFrame{
 			AckRanges: []AckRange{{Smallest: 80, Largest: 100}, {Smallest: 1, Largest: 50}},
 			DelayTime: time.Millisecond,
@@ -954,6 +962,7 @@ func FuzzFrames(f *testing.F) {
 
 		parser := NewFrameParser(true, true, true)
 		parser.SetAckDelayExponent(protocol.DefaultAckDelayExponent)
+		parser.EnableMultipath(65535, 0)
 
 		var b []byte
 		for len(data) > 0 {
