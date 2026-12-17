@@ -139,6 +139,8 @@ type Conn struct {
 	// Destination connection ID used during the handshake.
 	// Used to check source connection ID on incoming packets.
 	handshakeDestConnID protocol.ConnectionID
+	// The destination of a client's Initial can differ from our chosen CID.
+	receivedCryptoWithEmptyDCID bool
 	// Set for the client. Destination connection ID used on the first Initial sent.
 	origDestConnID protocol.ConnectionID
 	retrySrcConnID protocol.ConnectionID // only set for the client (and if a Retry was performed)
@@ -2009,6 +2011,9 @@ func (c *Conn) handleFrame(
 	wire.LogFrame(c.logger, f, false)
 	switch frame := f.(type) {
 	case *wire.CryptoFrame:
+		if !c.handshakeComplete && destConnID.Len() == 0 {
+			c.receivedCryptoWithEmptyDCID = true
+		}
 		err = c.handleCryptoFrame(frame, encLevel, rcvTime)
 	case *wire.ConnectionCloseFrame:
 		err = c.handleConnectionCloseFrame(frame)
@@ -2477,6 +2482,13 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error {
 	if c.qlogger != nil {
 		c.qlogTransportParameters(params, c.perspective.Opposite())
+	}
+	// RFC 10069, Section 2.1 requires nonempty CIDs even for a one-sided offer.
+	if params.InitialMaxPathID != nil && (c.handshakeDestConnID.Len() == 0 || c.receivedCryptoWithEmptyDCID) {
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: "received initial_max_path_id with a zero-length connection ID",
+		}
 	}
 	if err := c.checkTransportParameters(params); err != nil {
 		return &qerr.TransportError{

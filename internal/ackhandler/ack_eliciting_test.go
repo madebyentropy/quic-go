@@ -44,6 +44,17 @@ func TestIsFrameTypeAckEliciting(t *testing.T) {
 		wire.FrameTypeDatagramWithLength: true,
 		wire.FrameTypeAckFrequency:       true,
 		wire.FrameTypeImmediateAck:       true,
+
+		wire.FrameTypePathAck:                false,
+		wire.FrameTypePathAckECN:             false,
+		wire.FrameTypePathAbandon:            true,
+		wire.FrameTypePathStatusBackup:       true,
+		wire.FrameTypePathStatusAvailable:    true,
+		wire.FrameTypePathNewConnectionID:    true,
+		wire.FrameTypePathRetireConnectionID: true,
+		wire.FrameTypeMaxPathID:              true,
+		wire.FrameTypePathsBlocked:           true,
+		wire.FrameTypePathCIDsBlocked:        true,
 	}
 
 	for ft, expected := range testCases {

@@ -33,10 +33,24 @@ type (
 	NewConnectionIDFrame = wire.NewConnectionIDFrame
 	// A NewTokenFrame is a NEW_TOKEN frame.
 	NewTokenFrame = wire.NewTokenFrame
+	// A MaxPathIDFrame is a MAX_PATH_ID frame.
+	MaxPathIDFrame = wire.MaxPathIDFrame
+	// A PathAbandonFrame is a PATH_ABANDON frame.
+	PathAbandonFrame = wire.PathAbandonFrame
+	// A PathCIDsBlockedFrame is a PATH_CIDS_BLOCKED frame.
+	PathCIDsBlockedFrame = wire.PathCIDsBlockedFrame
 	// A PathChallengeFrame is a PATH_CHALLENGE frame.
 	PathChallengeFrame = wire.PathChallengeFrame
+	// A PathNewConnectionIDFrame is a PATH_NEW_CONNECTION_ID frame.
+	PathNewConnectionIDFrame = wire.PathNewConnectionIDFrame
 	// A PathResponseFrame is a PATH_RESPONSE frame.
 	PathResponseFrame = wire.PathResponseFrame
+	// A PathRetireConnectionIDFrame is a PATH_RETIRE_CONNECTION_ID frame.
+	PathRetireConnectionIDFrame = wire.PathRetireConnectionIDFrame
+	// A PathsBlockedFrame is a PATHS_BLOCKED frame.
+	PathsBlockedFrame = wire.PathsBlockedFrame
+	// A PathStatusFrame is a PATH_STATUS_BACKUP or PATH_STATUS_AVAILABLE frame.
+	PathStatusFrame = wire.PathStatusFrame
 	// A PingFrame is a PING frame.
 	PingFrame = wire.PingFrame
 	// A ResetStreamFrame is a RESET_STREAM frame.
@@ -120,6 +134,9 @@ func (f Frame) Encode(enc *jsontext.Encoder) error {
 		return encodeNewConnectionIDFrame(enc, frame)
 	case *RetireConnectionIDFrame:
 		return encodeRetireConnectionIDFrame(enc, frame)
+	case *PathStatusFrame, *PathAbandonFrame, *PathNewConnectionIDFrame,
+		*PathRetireConnectionIDFrame, *MaxPathIDFrame, *PathsBlockedFrame, *PathCIDsBlockedFrame:
+		return encodePathFrame(enc, frame)
 	case *PathChallengeFrame:
 		return encodePathChallengeFrame(enc, frame)
 	case *PathResponseFrame:
@@ -179,7 +196,13 @@ func encodeAckFrame(enc *jsontext.Encoder, f *AckFrame) error {
 	h := encoderHelper{enc: enc}
 	h.WriteToken(jsontext.BeginObject)
 	h.WriteToken(jsontext.String("frame_type"))
-	h.WriteToken(jsontext.String("ack"))
+	if f.HasPathID {
+		h.WriteToken(jsontext.String("path_ack"))
+		h.WriteToken(jsontext.String("path_id"))
+		h.WriteToken(jsontext.Uint(uint64(f.PathID)))
+	} else {
+		h.WriteToken(jsontext.String("ack"))
+	}
 	if f.DelayTime > 0 {
 		h.WriteToken(jsontext.String("ack_delay"))
 		h.WriteToken(jsontext.Float(milliseconds(f.DelayTime)))
@@ -361,6 +384,12 @@ func encodeNewConnectionIDFrame(enc *jsontext.Encoder, f *NewConnectionIDFrame) 
 	h.WriteToken(jsontext.BeginObject)
 	h.WriteToken(jsontext.String("frame_type"))
 	h.WriteToken(jsontext.String("new_connection_id"))
+	encodeConnectionIDFields(&h, f)
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
+
+func encodeConnectionIDFields(h *encoderHelper, f *NewConnectionIDFrame) {
 	h.WriteToken(jsontext.String("sequence_number"))
 	h.WriteToken(jsontext.Uint(f.SequenceNumber))
 	h.WriteToken(jsontext.String("retire_prior_to"))
@@ -369,8 +398,6 @@ func encodeNewConnectionIDFrame(enc *jsontext.Encoder, f *NewConnectionIDFrame) 
 	h.WriteToken(jsontext.String(hex.EncodeToString(f.ConnectionID.Bytes())))
 	h.WriteToken(jsontext.String("stateless_reset_token"))
 	h.WriteToken(jsontext.String(hex.EncodeToString(f.StatelessResetToken[:])))
-	h.WriteToken(jsontext.EndObject)
-	return h.err
 }
 
 func encodeRetireConnectionIDFrame(enc *jsontext.Encoder, f *RetireConnectionIDFrame) error {
@@ -391,6 +418,50 @@ func encodePathChallengeFrame(enc *jsontext.Encoder, f *PathChallengeFrame) erro
 	h.WriteToken(jsontext.String("path_challenge"))
 	h.WriteToken(jsontext.String("data"))
 	h.WriteToken(jsontext.String(hex.EncodeToString(f.Data[:])))
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
+
+func encodePathFrame(enc *jsontext.Encoder, frame any) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	field := func(name string, n uint64) {
+		h.WriteToken(jsontext.String(name))
+		h.WriteToken(jsontext.Uint(n))
+	}
+	h.WriteToken(jsontext.String("frame_type"))
+	switch f := frame.(type) {
+	case *PathStatusFrame:
+		if f.Backup {
+			h.WriteToken(jsontext.String("path_status_backup"))
+		} else {
+			h.WriteToken(jsontext.String("path_status_available"))
+		}
+		field("path_id", uint64(f.PathID))
+		field("sequence_number", f.SequenceNumber)
+	case *PathAbandonFrame:
+		h.WriteToken(jsontext.String("path_abandon"))
+		field("path_id", uint64(f.PathID))
+		field("error_code", f.ErrorCode)
+	case *PathNewConnectionIDFrame:
+		h.WriteToken(jsontext.String("path_new_connection_id"))
+		field("path_id", uint64(f.PathID))
+		encodeConnectionIDFields(&h, &f.NewConnectionIDFrame)
+	case *PathRetireConnectionIDFrame:
+		h.WriteToken(jsontext.String("path_retire_connection_id"))
+		field("path_id", uint64(f.PathID))
+		field("sequence_number", f.SequenceNumber)
+	case *MaxPathIDFrame:
+		h.WriteToken(jsontext.String("max_path_id"))
+		field("maximum_path_id", uint64(f.MaxPathID))
+	case *PathsBlockedFrame:
+		h.WriteToken(jsontext.String("paths_blocked"))
+		field("maximum_path_id", uint64(f.MaxPathID))
+	case *PathCIDsBlockedFrame:
+		h.WriteToken(jsontext.String("path_cids_blocked"))
+		field("path_id", uint64(f.PathID))
+		field("next_sequence_number", f.NextSequenceNumber)
+	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
@@ -458,6 +529,24 @@ func frameTypeName(t wire.FrameType) string {
 		return "ping"
 	case wire.FrameTypeAck, wire.FrameTypeAckECN:
 		return "ack"
+	case wire.FrameTypePathAck, wire.FrameTypePathAckECN:
+		return "path_ack"
+	case wire.FrameTypePathAbandon:
+		return "path_abandon"
+	case wire.FrameTypePathStatusBackup:
+		return "path_status_backup"
+	case wire.FrameTypePathStatusAvailable:
+		return "path_status_available"
+	case wire.FrameTypePathNewConnectionID:
+		return "path_new_connection_id"
+	case wire.FrameTypePathRetireConnectionID:
+		return "path_retire_connection_id"
+	case wire.FrameTypeMaxPathID:
+		return "max_path_id"
+	case wire.FrameTypePathsBlocked:
+		return "paths_blocked"
+	case wire.FrameTypePathCIDsBlocked:
+		return "path_cids_blocked"
 	case wire.FrameTypeResetStream:
 		return "reset_stream"
 	case wire.FrameTypeStopSending:
