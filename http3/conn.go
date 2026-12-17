@@ -12,11 +12,11 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/quic-go/qpack"
 	"github.com/madebyentropy/quic-go"
 	"github.com/madebyentropy/quic-go/http3/qlog"
 	"github.com/madebyentropy/quic-go/qlogwriter"
 	"github.com/madebyentropy/quic-go/quicvarint"
+	"github.com/quic-go/qpack"
 )
 
 const maxQuarterStreamID = 1<<60 - 1

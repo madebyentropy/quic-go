@@ -12,9 +12,10 @@ permissions:
 jobs:
   PR:
     env:
-      # Forked PRs don't receive repository secrets, so they run without corpus storage.
+      # Use the upstream corpus only when this repository has access to it.
       CLUSTERFUZZ_LITE_STORAGE_REPO: >-
         ${{
+          github.repository == 'quic-go/quic-go' && secrets.CLUSTERFUZZ_LITE_STORAGE != '' &&
           github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
           format('https://{0}@github.com/quic-go/clusterfuzzlite-storage.git', secrets.CLUSTERFUZZ_LITE_STORAGE) || ''
         }}
