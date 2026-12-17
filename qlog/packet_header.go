@@ -3,8 +3,8 @@ package qlog
 import (
 	"encoding/hex"
 
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/qlogwriter/jsontext"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/qlogwriter/jsontext"
 )
 
 type Token struct {

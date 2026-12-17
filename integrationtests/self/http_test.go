@@ -24,11 +24,11 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/http3/qlog"
-	"github.com/quic-go/quic-go/testutils/events"
-	"github.com/quic-go/quic-go/testutils/simnet"
+	"github.com/madebyentropy/quic-go"
+	"github.com/madebyentropy/quic-go/http3"
+	"github.com/madebyentropy/quic-go/http3/qlog"
+	"github.com/madebyentropy/quic-go/testutils/events"
+	"github.com/madebyentropy/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

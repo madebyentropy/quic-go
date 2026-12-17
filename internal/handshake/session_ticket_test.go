@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/wire"
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/wire"
+	"github.com/madebyentropy/quic-go/quicvarint"
 
 	"github.com/stretchr/testify/require"
 )

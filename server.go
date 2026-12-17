@@ -9,15 +9,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go/internal/handshake"
-	"github.com/quic-go/quic-go/internal/monotime"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/udp"
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/internal/wire"
-	"github.com/quic-go/quic-go/qlog"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/madebyentropy/quic-go/internal/handshake"
+	"github.com/madebyentropy/quic-go/internal/monotime"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/qerr"
+	"github.com/madebyentropy/quic-go/internal/udp"
+	"github.com/madebyentropy/quic-go/internal/utils"
+	"github.com/madebyentropy/quic-go/internal/wire"
+	"github.com/madebyentropy/quic-go/qlog"
+	"github.com/madebyentropy/quic-go/qlogwriter"
 )
 
 // ErrServerClosed is returned by [Listener.Accept] or [EarlyListener.Accept]
