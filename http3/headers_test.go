@@ -10,11 +10,11 @@ import (
 	"slices"
 	"testing"
 
-	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
-	"github.com/quic-go/qpack"
 	"github.com/madebyentropy/quic-go"
 	"github.com/madebyentropy/quic-go/http3/qlog"
 	"github.com/madebyentropy/quic-go/testutils/events"
+	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
+	"github.com/quic-go/qpack"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
