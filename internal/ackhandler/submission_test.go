@@ -48,3 +48,37 @@ func TestSubmissionRecovery(t *testing.T) {
 	require.Zero(t, h.hist.NumOutstanding())
 	require.Zero(t, h.appDataPackets.numOutstanding)
 }
+
+func TestSubmissionMigration(t *testing.T) {
+	h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+	var tracker packetTracker
+	now := monotime.Now()
+	var pending, rejected PacketSubmission
+	h.SentPacket(now, 1, protocol.InvalidPacketNumber, nil, []Frame{tracker.NewPingFrame(1)}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1200, false, false)
+	h.TrackSubmission(1, &pending)
+	old := PacketPath{Slot: 1, Revision: 3, Epoch: 7}
+	pending.Start(old, 2)
+	pending.Finish(1000)
+	h.MigratedPath(now, 1200)
+	require.Zero(t, h.bytesInFlight)
+	require.Equal(t, []protocol.PacketNumber{1}, tracker.Lost)
+
+	// a rejected ACK-only packet must not cause another congestion charge.
+	h.SentPacket(now, 2, 0, nil, nil, protocol.Encryption1RTT, protocol.ECNUnsupported, 32, false, false)
+	h.TrackSubmission(2, &rejected)
+	rejected.DiscardUnstarted()
+	h.SentPacket(now, 3, protocol.InvalidPacketNumber, nil, []Frame{tracker.NewPingFrame(3)}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1200, false, false)
+	pending.Finish(200)
+	path, n, at := pending.Result()
+	require.Equal(t, old, path)
+	require.EqualValues(t, 1200, n)
+	require.False(t, at.IsZero())
+	require.EqualValues(t, 1200, h.bytesInFlight)
+	_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(3)}, protocol.Encryption1RTT, now.Add(time.Millisecond))
+	require.NoError(t, err)
+	require.Equal(t, []protocol.PacketNumber{3}, tracker.Acked)
+	require.Equal(t, []protocol.PacketNumber{1}, tracker.Lost)
+	require.Zero(t, h.bytesInFlight)
+	require.Zero(t, h.hist.NumOutstanding())
+	require.Zero(t, h.appDataPackets.numOutstanding)
+}
