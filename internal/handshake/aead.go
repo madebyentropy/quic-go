@@ -9,6 +9,10 @@ import (
 )
 
 func createAEAD(suite cipherSuite, trafficSecret []byte, v protocol.Version) cipher.AEAD {
+	return createPathAEAD(suite, trafficSecret, v, 0)
+}
+
+func createPathAEAD(suite cipherSuite, trafficSecret []byte, v protocol.Version, id protocol.PathID) cipher.AEAD {
 	keyLabel := hkdfLabelKeyV1
 	ivLabel := hkdfLabelIVV1
 	if v == protocol.Version2 {
@@ -17,6 +21,13 @@ func createAEAD(suite cipherSuite, trafficSecret []byte, v protocol.Version) cip
 	}
 	key := hkdfExpandLabel(suite.Hash, trafficSecret, []byte{}, keyLabel, suite.KeyLen)
 	iv := hkdfExpandLabel(suite.Hash, trafficSecret, []byte{}, ivLabel, suite.IVLen())
+	return newPathAEAD(suite, key, iv, id)
+}
+
+func newPathAEAD(suite cipherSuite, key, iv []byte, id protocol.PathID) cipher.AEAD {
+	// RFC 10069 Section 2.4: XOR the high 32 bits once. The TLS AEAD XORs the
+	// remaining 64 bits with the packet number, independently on each path.
+	binary.BigEndian.PutUint32(iv, binary.BigEndian.Uint32(iv)^uint32(id))
 	return suite.AEAD(key, iv)
 }
 

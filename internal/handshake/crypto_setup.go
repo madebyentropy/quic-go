@@ -315,7 +315,10 @@ func (h *cryptoSetup) handleTransportParameters(data []byte) error {
 		return err
 	}
 	h.peerParams = &tp
-	h.events = append(h.events, Event{Kind: EventReceivedTransportParameters, TransportParameters: h.peerParams})
+	if h.ourParams.InitialMaxPathID != nil && tp.InitialMaxPathID != nil {
+		h.aead.enableMultipath()
+	}
+	h.events = append(h.events, Event{Kind: EventReceivedTransportParameters, TransportParameters: h.peerParams, Multipath: h.aead.mp})
 	return nil
 }
 
@@ -634,6 +637,9 @@ func (h *cryptoSetup) Get1RTTSealer() (ShortHeaderSealer, error) {
 	if !h.has1RTTSealer {
 		return nil, ErrKeysNotYetAvailable
 	}
+	if h.aead.mp != nil {
+		return h.aead.mp.Sealer(0)
+	}
 	return h.aead, nil
 }
 
@@ -675,6 +681,9 @@ func (h *cryptoSetup) Get1RTTOpener() (ShortHeaderOpener, error) {
 		h.first1RTTPacketTime = monotime.Now()
 	}
 	h.maybeDrop0RTTKeys()
+	if h.aead.mp != nil {
+		return h.aead.mp.Opener(0)
+	}
 	return h.aead, nil
 }
 
