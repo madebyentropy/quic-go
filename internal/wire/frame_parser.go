@@ -18,6 +18,9 @@ type FrameParser struct {
 	supportsDatagrams     bool
 	supportsResetStreamAt bool
 	supportsAckFrequency  bool
+	multipath             bool
+	localMaxPathID        protocol.PathID
+	peerInitialMaxPathID  protocol.PathID
 
 	// To avoid allocating when parsing, keep a single ACK frame struct.
 	// It is used over and over again.
@@ -32,6 +35,19 @@ func NewFrameParser(supportsDatagrams, supportsResetStreamAt, supportsAckFrequen
 		supportsAckFrequency:  supportsAckFrequency,
 		ackFrame:              &AckFrame{},
 	}
+}
+
+// EnableMultipath permits RFC 10069 frames after both endpoints negotiate
+// the extension. The two advertised limits can differ.
+func (p *FrameParser) EnableMultipath(localMax, peerInitialMax protocol.PathID) {
+	p.multipath = true
+	p.localMaxPathID = localMax
+	p.peerInitialMaxPathID = peerInitialMax
+}
+
+// RaiseMaxPathID records increases advertised to the peer by MAX_PATH_ID.
+func (p *FrameParser) RaiseMaxPathID(id protocol.PathID) {
+	p.localMaxPathID = max(p.localMaxPathID, id)
 }
 
 // ParseType parses the frame type of the next frame.
@@ -66,19 +82,22 @@ func (p *FrameParser) ParseType(b []byte, encLevel protocol.EncryptionLevel) (Fr
 		valid := ft.isValidRFC9000() ||
 			(p.supportsDatagrams && ft.IsDatagramFrameType()) ||
 			(p.supportsResetStreamAt && ft == FrameTypeResetStreamAt) ||
-			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck))
+			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck)) ||
+			(p.multipath && ft.isMultipath())
+		// RFC 10069, Section 4 forbids path frames before 1-RTT, even
+		// before the handshake determines whether multipath was negotiated.
+		if (valid || ft.isMultipath()) && !ft.isAllowedAtEncLevel(encLevel) {
+			return 0, parsed, &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				FrameType:    typ,
+				ErrorMessage: fmt.Sprintf("%d not allowed at encryption level %s", ft, encLevel),
+			}
+		}
 		if !valid {
 			return 0, parsed, &qerr.TransportError{
 				ErrorCode:    qerr.FrameEncodingError,
 				FrameType:    typ,
 				ErrorMessage: errUnknownFrameType.Error(),
-			}
-		}
-		if !ft.isAllowedAtEncLevel(encLevel) {
-			return 0, parsed, &qerr.TransportError{
-				ErrorCode:    qerr.ProtocolViolation,
-				FrameType:    typ,
-				ErrorMessage: fmt.Sprintf("%d not allowed at encryption level %s", ft, encLevel),
 			}
 		}
 		return ft, parsed, nil
@@ -104,6 +123,17 @@ func (p *FrameParser) ParseAckFrame(frameType FrameType, data []byte, encLevel p
 		ackDelayExponent = protocol.DefaultAckDelayExponent
 	}
 	p.ackFrame.Reset()
+	var prefix int
+	if frameType.isPathAck() {
+		id, n, err := p.parsePathID(frameType, data)
+		if err != nil {
+			return nil, 0, err
+		}
+		p.ackFrame.HasPathID = true
+		p.ackFrame.PathID = id
+		prefix = n
+		data = data[n:]
+	}
 	l, err := parseAckFrame(p.ackFrame, data, frameType, ackDelayExponent, v)
 	if err != nil {
 		return nil, l, &qerr.TransportError{
@@ -113,7 +143,7 @@ func (p *FrameParser) ParseAckFrame(frameType FrameType, data []byte, encLevel p
 		}
 	}
 
-	return p.ackFrame, l, nil
+	return p.ackFrame, prefix + l, nil
 }
 
 func (p *FrameParser) ParseDatagramFrame(frameType FrameType, data []byte, v protocol.Version) (*DatagramFrame, int, error) {
@@ -176,6 +206,10 @@ func (p *FrameParser) ParseLessCommonFrame(frameType FrameType, data []byte, v p
 		frame, l, err = parseAckFrequencyFrame(data, v)
 	case FrameTypeImmediateAck:
 		frame = &ImmediateAckFrame{}
+	case FrameTypePathAbandon, FrameTypePathStatusBackup, FrameTypePathStatusAvailable,
+		FrameTypePathNewConnectionID, FrameTypePathRetireConnectionID, FrameTypeMaxPathID,
+		FrameTypePathsBlocked, FrameTypePathCIDsBlocked:
+		return p.parsePathFrame(frameType, data, v)
 	default:
 		err = errUnknownFrameType
 	}

@@ -751,6 +751,7 @@ type ParametersSet struct {
 	AckDelayExponent                uint8
 	MaxAckDelay                     time.Duration
 	ActiveConnectionIDLimit         uint64
+	InitialMaxPathID                *protocol.PathID
 	InitialMaxData                  protocol.ByteCount
 	InitialMaxStreamDataBidiLocal   protocol.ByteCount
 	InitialMaxStreamDataBidiRemote  protocol.ByteCount
@@ -802,6 +803,10 @@ func (e ParametersSet) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	if e.ActiveConnectionIDLimit != 0 {
 		h.WriteToken(jsontext.String("active_connection_id_limit"))
 		h.WriteToken(jsontext.Uint(e.ActiveConnectionIDLimit))
+	}
+	if e.InitialMaxPathID != nil {
+		h.WriteToken(jsontext.String("initial_max_path_id"))
+		h.WriteToken(jsontext.Uint(uint64(*e.InitialMaxPathID)))
 	}
 	if e.InitialMaxData != 0 {
 		h.WriteToken(jsontext.String("initial_max_data"))

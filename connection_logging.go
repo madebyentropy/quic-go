@@ -48,6 +48,8 @@ func toQlogFrame(frame wire.Frame) qlog.Frame {
 
 func toQlogAckFrame(f *wire.AckFrame) *qlog.AckFrame {
 	ack := &qlog.AckFrame{
+		HasPathID: f.HasPathID,
+		PathID:    f.PathID,
 		AckRanges: slices.Clone(f.AckRanges),
 		DelayTime: f.DelayTime,
 		ECNCE:     f.ECNCE,
@@ -213,6 +215,7 @@ func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy prot
 		AckDelayExponent:                tp.AckDelayExponent,
 		MaxAckDelay:                     tp.MaxAckDelay,
 		ActiveConnectionIDLimit:         tp.ActiveConnectionIDLimit,
+		InitialMaxPathID:                tp.InitialMaxPathID,
 		InitialMaxData:                  tp.InitialMaxData,
 		InitialMaxStreamDataBidiLocal:   tp.InitialMaxStreamDataBidiLocal,
 		InitialMaxStreamDataBidiRemote:  tp.InitialMaxStreamDataBidiRemote,

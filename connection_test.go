@@ -1299,6 +1299,33 @@ func TestConnectionTransportParametersDuring0RTT(t *testing.T) {
 	<-done
 }
 
+func TestMultipathOfferNeedsNonemptyConnectionIDs(t *testing.T) {
+	t.Run("source", func(t *testing.T) {
+		tc := newServerTestConnection(t, nil, nil, false)
+		err := tc.conn.handleTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID: protocol.ZeroLengthConnectionID,
+			InitialMaxPathID:          new(protocol.PathID),
+		})
+		require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation})
+	})
+	t.Run("destination", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		tc := newClientTestConnection(t, ctrl, nil, false, connectionOptCryptoSetup(cs))
+		cs.EXPECT().NextEvent().Return(handshake.Event{
+			Kind: handshake.EventReceivedTransportParameters,
+			TransportParameters: &wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				InitialMaxPathID:                new(protocol.PathID),
+			},
+		})
+		_, err := tc.conn.handleFrame(&wire.CryptoFrame{Offset: 1, Data: []byte{1}},
+			protocol.EncryptionHandshake, protocol.ZeroLengthConnectionID, monotime.Now())
+		require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation})
+	})
+}
+
 func TestConnectionTransportParameterValidationFailureServer(t *testing.T) {
 	tc := newServerTestConnection(t, nil, nil, false)
 	err := tc.conn.handleTransportParameters(&wire.TransportParameters{

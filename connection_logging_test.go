@@ -39,6 +39,8 @@ func TestConnectionLoggingStreamFrame(t *testing.T) {
 
 func TestConnectionLoggingAckFrame(t *testing.T) {
 	ack := &wire.AckFrame{
+		HasPathID: true,
+		PathID:    3,
 		AckRanges: []wire.AckRange{
 			{Smallest: 1, Largest: 3},
 			{Smallest: 6, Largest: 7},
@@ -51,7 +53,10 @@ func TestConnectionLoggingAckFrame(t *testing.T) {
 	f := toQlogFrame(ack)
 	// now modify the ACK range in the original frame
 	ack.AckRanges[0].Smallest = 2
+	ack.Reset()
 	require.Equal(t, &qlog.AckFrame{
+		HasPathID: true,
+		PathID:    3,
 		AckRanges: []wire.AckRange{
 			{Smallest: 1, Largest: 3}, // unchanged, since the ACK ranges were cloned
 			{Smallest: 6, Largest: 7},

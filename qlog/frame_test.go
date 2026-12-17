@@ -336,6 +336,40 @@ func TestRetireConnectionIDFrame(t *testing.T) {
 	)
 }
 
+func TestMultipathFrames(t *testing.T) {
+	// A PATH_ACK for path 0 must be distinguishable from an ordinary ACK.
+	check(t, &AckFrame{HasPathID: true, AckRanges: []AckRange{{Smallest: 7, Largest: 7}}},
+		`{"frame_type":"path_ack","path_id":0,"acked_ranges":[[7]]}`)
+	check(t, &AckFrame{HasPathID: true, PathID: 3, ECT0: 2, AckRanges: []AckRange{{Smallest: 6, Largest: 7}}},
+		`{"frame_type":"path_ack","path_id":3,"acked_ranges":[[6,7]],"ect0":2,"ect1":0,"ce":0}`)
+	check(t, &PathStatusFrame{PathID: 3, SequenceNumber: 5, Backup: true},
+		`{"frame_type":"path_status_backup","path_id":3,"sequence_number":5}`)
+	check(t, &PathStatusFrame{PathID: 3, SequenceNumber: 6},
+		`{"frame_type":"path_status_available","path_id":3,"sequence_number":6}`)
+	check(t, &PathNewConnectionIDFrame{
+		PathID: 3,
+		NewConnectionIDFrame: NewConnectionIDFrame{
+			SequenceNumber:      4,
+			RetirePriorTo:       2,
+			ConnectionID:        protocol.ParseConnectionID([]byte{0xab, 0xcd}),
+			StatelessResetToken: protocol.StatelessResetToken{0x42},
+		},
+	}, `{
+		"frame_type":"path_new_connection_id","path_id":3,"sequence_number":4,
+		"retire_prior_to":2,"connection_id":"abcd","stateless_reset_token":"42000000000000000000000000000000"
+	}`)
+	check(t, &PathRetireConnectionIDFrame{PathID: 3, SequenceNumber: 0},
+		`{"frame_type":"path_retire_connection_id","path_id":3,"sequence_number":0}`)
+	check(t, &PathAbandonFrame{PathID: 3, ErrorCode: 62},
+		`{"frame_type":"path_abandon","path_id":3,"error_code":62}`)
+	check(t, &MaxPathIDFrame{MaxPathID: 4},
+		`{"frame_type":"max_path_id","maximum_path_id":4}`)
+	check(t, &PathsBlockedFrame{MaxPathID: 4},
+		`{"frame_type":"paths_blocked","maximum_path_id":4}`)
+	check(t, &PathCIDsBlockedFrame{PathID: 3, NextSequenceNumber: 5},
+		`{"frame_type":"path_cids_blocked","path_id":3,"next_sequence_number":5}`)
+}
+
 func TestPathChallengeFrame(t *testing.T) {
 	check(t,
 		&PathChallengeFrame{Data: [8]byte{0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xc0, 0x01}},

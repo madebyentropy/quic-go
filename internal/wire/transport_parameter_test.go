@@ -130,6 +130,41 @@ func TestMarshalAndUnmarshalTransportParameters(t *testing.T) {
 	require.Equal(t, minAckDelay, *p.MinAckDelay)
 }
 
+func TestInitialMaxPathID(t *testing.T) {
+	for _, pers := range []protocol.Perspective{protocol.PerspectiveClient, protocol.PerspectiveServer} {
+		p := TransportParameters{
+			InitialSourceConnectionID: protocol.ParseConnectionID([]byte{1}),
+			ActiveConnectionIDLimit:   2,
+		}
+		var parsed TransportParameters
+		for _, id := range []protocol.PathID{0, 1, math.MaxUint32} {
+			p.InitialMaxPathID = &id
+			b := p.Marshal(pers)
+			require.NoError(t, parsed.Unmarshal(b, pers))
+			require.Equal(t, &id, parsed.InitialMaxPathID)
+			ticket := p.MarshalForSessionTicket(nil)
+			require.NoError(t, parsed.UnmarshalFromSessionTicket(ticket))
+			require.Nil(t, parsed.InitialMaxPathID)
+			require.Error(t, parsed.UnmarshalFromSessionTicket(append(ticket, 0x3e, 1, 0)))
+		}
+		p.InitialMaxPathID = nil
+		b := p.Marshal(pers)
+		require.NoError(t, parsed.Unmarshal(append(b, 0x3e, 1, 0), pers))
+		require.Equal(t, new(protocol.PathID), parsed.InitialMaxPathID)
+		require.NoError(t, parsed.Unmarshal(b, pers))
+		require.Nil(t, parsed.InitialMaxPathID)
+		for _, malformed := range [][]byte{
+			{0x3e, 0},
+			{0x3e, 2, 0, 0},
+			{0x3e, 1, 0, 0x3e, 1, 0},
+			quicvarint.Append([]byte{0x3e, 8}, 1<<32),
+		} {
+			err := parsed.Unmarshal(append(b, malformed...), pers)
+			require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
+		}
+	}
+}
+
 func TestResetStreamAtTransportParameterCodepoints(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1048,6 +1083,7 @@ func FuzzTransportParameters(f *testing.F) {
 			ActiveConnectionIDLimit: 2,
 		}).Marshal(protocol.PerspectiveServer), savedParams},
 		{zeroRTTParams, savedParams},
+		{appendInitialSourceConnectionID([]byte{0x3e, 1, 0}), savedParams},
 		{(&TransportParameters{
 			ActiveConnectionIDLimit: 2,
 			RetrySourceConnectionID: rcid,
