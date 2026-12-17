@@ -360,6 +360,16 @@ func (h *sentPacketHandler) SentPacket(
 	h.setLossDetectionTimer(t)
 }
 
+// track the actual packet number, including gaps from skipped numbers.
+// SentPacket already charged this packet to congestion and pacing.
+func (h *sentPacketHandler) TrackSubmission(pn protocol.PacketNumber, s *PacketSubmission) {
+	i, ok := h.hist.getIndex(pn)
+	if !ok || h.hist.packets[i] == nil || h.hist.packets[i].EncryptionLevel != protocol.Encryption1RTT {
+		panic("invalid tracked packet")
+	}
+	h.hist.packets[i].submission = s
+}
+
 func (h *sentPacketHandler) qlogMetricsUpdated() {
 	metricsUpdatedEvent := h.lastMetrics
 	var updated bool
@@ -908,6 +918,20 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			break
 		}
 		if p.EncryptionLevel.PacketNumberSpace() != space {
+			continue
+		}
+
+		// only recover a confirmed local rejection after forward progress.
+		// a disconnected writer must not spin retransmitting into an outage.
+		// keep the normal congestion response, but never infer network
+		// reordering from a packet that could not have reached the peer.
+		if s := p.submission; s != nil && s.finished.Load() != 0 && protocol.ByteCount(s.submitted.Load()) < p.Length {
+			h.hist.DeclareLost(pn)
+			if p.IsAckEliciting() {
+				h.removeFromBytesInFlight(p)
+				h.queueFramesForRetransmission(p)
+				h.congestion.OnCongestionEvent(pn)
+			}
 			continue
 		}
 

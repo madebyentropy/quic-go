@@ -9,6 +9,7 @@ import (
 
 type sender interface {
 	Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN)
+	SendTracked(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN, receipts []PacketSubmission)
 	SendProbe(*udp.PacketBuffer, net.Addr, udp.PacketInfo)
 	Run() error
 	WouldBlock() bool
@@ -17,9 +18,10 @@ type sender interface {
 }
 
 type queueEntry struct {
-	buf     *udp.PacketBuffer
-	gsoSize uint16
-	ecn     protocol.ECN
+	buf      *udp.PacketBuffer
+	receipts []PacketSubmission
+	gsoSize  uint16
+	ecn      protocol.ECN
 }
 
 type sendQueue struct {
@@ -48,8 +50,13 @@ func newSendQueue(conn sendConn) sender {
 // Callers need to make sure that there's actually space in the send queue by calling WouldBlock.
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) {
+	h.SendTracked(p, gsoSize, ecn, nil)
+}
+
+func (h *sendQueue) SendTracked(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN, receipts []PacketSubmission) {
+	e := queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, receipts: receipts}
 	select {
-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
+	case h.queue <- e:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
 			select {
@@ -58,6 +65,7 @@ func (h *sendQueue) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) 
 			}
 		}
 	case <-h.runStopped:
+		e.releaseWrite()
 	default:
 		panic("sendQueue.Send would have blocked")
 	}
@@ -88,7 +96,9 @@ func (h *sendQueue) Run() error {
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
-			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
+			err := e.write(h.conn)
+			e.releaseWrite()
+			if err != nil {
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
@@ -97,7 +107,6 @@ func (h *sendQueue) Run() error {
 					return err
 				}
 			}
-			e.buf.Release()
 			select {
 			case h.available <- struct{}{}:
 			default:
@@ -110,4 +119,8 @@ func (h *sendQueue) Close() {
 	close(h.closeCalled)
 	// wait until the run loop returned
 	<-h.runStopped
+	// a failed writer can leave a suffix that will never reach Submit.
+	for len(h.queue) != 0 {
+		(<-h.queue).releaseWrite()
+	}
 }

@@ -226,6 +226,42 @@ func (c *MockSenderSendProbeCall) DoAndReturn(f func(*udp.PacketBuffer, net.Addr
 	return c
 }
 
+// SendTracked mocks base method.
+func (m *MockSender) SendTracked(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN, receipts []PacketSubmission) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SendTracked", p, gsoSize, ecn, receipts)
+}
+
+// SendTracked indicates an expected call of SendTracked.
+func (mr *MockSenderMockRecorder) SendTracked(p, gsoSize, ecn, receipts any) *MockSenderSendTrackedCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendTracked", reflect.TypeOf((*MockSender)(nil).SendTracked), p, gsoSize, ecn, receipts)
+	return &MockSenderSendTrackedCall{Call: call}
+}
+
+// MockSenderSendTrackedCall wrap *gomock.Call
+type MockSenderSendTrackedCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSenderSendTrackedCall) Return() *MockSenderSendTrackedCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSenderSendTrackedCall) Do(f func(*udp.PacketBuffer, uint16, protocol.ECN, []PacketSubmission)) *MockSenderSendTrackedCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSenderSendTrackedCall) DoAndReturn(f func(*udp.PacketBuffer, uint16, protocol.ECN, []PacketSubmission)) *MockSenderSendTrackedCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // WouldBlock mocks base method.
 func (m *MockSender) WouldBlock() bool {
 	m.ctrl.T.Helper()

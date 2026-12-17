@@ -638,3 +638,39 @@ func (c *MockSentPacketHandlerTimeUntilSendCall) DoAndReturn(f func() monotime.T
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
+
+// TrackSubmission mocks base method.
+func (m *MockSentPacketHandler) TrackSubmission(arg0 protocol.PacketNumber, arg1 *ackhandler.PacketSubmission) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "TrackSubmission", arg0, arg1)
+}
+
+// TrackSubmission indicates an expected call of TrackSubmission.
+func (mr *MockSentPacketHandlerMockRecorder) TrackSubmission(arg0, arg1 any) *MockSentPacketHandlerTrackSubmissionCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TrackSubmission", reflect.TypeOf((*MockSentPacketHandler)(nil).TrackSubmission), arg0, arg1)
+	return &MockSentPacketHandlerTrackSubmissionCall{Call: call}
+}
+
+// MockSentPacketHandlerTrackSubmissionCall wrap *gomock.Call
+type MockSentPacketHandlerTrackSubmissionCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSentPacketHandlerTrackSubmissionCall) Return() *MockSentPacketHandlerTrackSubmissionCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSentPacketHandlerTrackSubmissionCall) Do(f func(protocol.PacketNumber, *ackhandler.PacketSubmission)) *MockSentPacketHandlerTrackSubmissionCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSentPacketHandlerTrackSubmissionCall) DoAndReturn(f func(protocol.PacketNumber, *ackhandler.PacketSubmission)) *MockSentPacketHandlerTrackSubmissionCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}

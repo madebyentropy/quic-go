@@ -25,6 +25,7 @@ type sendConn interface {
 type virtualConn struct {
 	udp.Conn
 	writeBatch func([]byte, net.Addr, uint16) (int, error)
+	writer     *PacketWriter
 }
 
 func virtualBatch(c sendConn) *virtualConn {

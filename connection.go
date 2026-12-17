@@ -150,8 +150,9 @@ type Conn struct {
 	version     protocol.Version
 	config      *Config
 
-	conn      sendConn
-	sendQueue sender
+	conn        sendConn
+	sendQueue   sender
+	writerReady <-chan struct{}
 
 	// lazily initialzed: most connections never migrate
 	pathManager         *pathManager
@@ -661,6 +662,8 @@ runLoop:
 			case <-c.timer.C:
 			case <-c.sendingScheduled:
 			case <-sendQueueAvailable:
+			case <-c.writerReady:
+				c.writerReady = nil
 			case <-c.notifyReceivedPacket:
 				wasProcessed, err := c.handlePackets()
 				if err != nil {
@@ -715,6 +718,7 @@ runLoop:
 		}
 
 		if c.sendQueue.WouldBlock() {
+			c.writerReady = nil
 			// The send queue is still busy sending out packets. Wait until there's space to enqueue new packets.
 			sendQueueAvailable = c.sendQueue.Available()
 			// Cancel the pacing timer, as we can't send any more packets until the send queue is available again.
@@ -733,6 +737,7 @@ runLoop:
 			break runLoop
 		}
 		if c.sendQueue.WouldBlock() {
+			c.writerReady = nil
 			// The send queue is still busy sending out packets. Wait until there's space to enqueue new packets.
 			sendQueueAvailable = c.sendQueue.Available()
 			// Cancel the pacing timer, as we can't send any more packets until the send queue is available again.
@@ -2582,6 +2587,7 @@ func (c *Conn) maxMTU() protocol.ByteCount {
 
 func (c *Conn) triggerSending(now monotime.Time) error {
 	c.pacingDeadline = 0
+	c.writerReady = nil
 
 	sendMode := c.sentPacketHandler.SendMode(now)
 	switch sendMode {
@@ -2685,8 +2691,11 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		return nil
 	}
 
-	if c.conn.capabilities().GSO || virtualBatch(c.conn) != nil {
-		return c.sendPacketsWithGSO(now)
+	if v := virtualBatch(c.conn); v != nil {
+		return c.sendPacketsWithGSO(now, v.writer)
+	}
+	if c.conn.capabilities().GSO {
+		return c.sendPacketsWithGSO(now, nil)
 	}
 	return c.sendPacketsWithoutGSO(now)
 }
@@ -2708,7 +2717,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	for {
 		buf := udp.GetPacketBuffer()
 		ecn := c.sentPacketHandler.ECNMode(true)
-		if _, err := c.appendOneShortHeaderPacket(buf, c.preferredPacketSize(), ecn, now); err != nil {
+		if _, _, err := c.appendOneShortHeaderPacket(buf, c.preferredPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
 				buf.Release()
 				return nil
@@ -2739,16 +2748,37 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	}
 }
 
-func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
+func (c *Conn) writerBlocked(writer *PacketWriter) bool {
+	if writer == nil || writer.Blocked == nil || c.framer.hasPathResponse() {
+		return false
+	}
+	c.writerReady = writer.Blocked(c.conn.RemoteAddr())
+	if c.writerReady == nil {
+		return false
+	}
+	// like a congestion limit, keep ACK, PTO and idle timers running.
+	c.blocked = blockModeCongestionLimited
+	return true
+}
+
+func (c *Conn) sendPacketsWithGSO(now monotime.Time, writer *PacketWriter) error {
+	if c.writerBlocked(writer) {
+		return c.maybeSendAckOnlyPacket(now)
+	}
+	// the smallest permitted packing hint is 1000 bytes. a short tail
+	// terminates a batch. don't infer packet numbers from the stride.
+	var numbers [protocol.MaxLargePacketBufferSize/1000 + 1]protocol.PacketNumber
+	count := 0
 	buf := udp.GetLargePacketBuffer()
 	maxSize := c.preferredPacketSize()
 
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
 		var dontSendMore bool
-		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
+		size, pn, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
 		if err != nil {
 			if err != errNothingToPack {
+				buf.Release()
 				return err
 			}
 			if buf.Len() == 0 {
@@ -2756,6 +2786,9 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 				return nil
 			}
 			dontSendMore = true
+		} else if writer != nil && writer.Submit != nil {
+			numbers[count] = pn
+			count++
 		}
 
 		if !dontSendMore {
@@ -2780,7 +2813,16 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			continue
 		}
 
-		c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		if count > 0 {
+			receipts := make([]PacketSubmission, count)
+			for i, number := range numbers[:count] {
+				c.sentPacketHandler.TrackSubmission(number, &receipts[i])
+			}
+			c.sendQueue.SendTracked(buf, uint16(maxSize), ecn, receipts)
+			count = 0
+		} else {
+			c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		}
 
 		if dontSendMore {
 			return nil
@@ -2797,6 +2839,9 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			return nil
 		}
 
+		if c.writerBlocked(writer) {
+			return nil
+		}
 		ecn = nextECN
 		buf = udp.GetLargePacketBuffer()
 		maxSize = c.preferredPacketSize()
@@ -2879,16 +2924,16 @@ func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) 
 
 // appendOneShortHeaderPacket appends a new packet to the given packetBuffer.
 // If there was nothing to pack, the returned size is 0.
-func (c *Conn) appendOneShortHeaderPacket(buf *udp.PacketBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, error) {
+func (c *Conn) appendOneShortHeaderPacket(buf *udp.PacketBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, protocol.PacketNumber, error) {
 	startLen := buf.Len()
 	p, err := c.packer.AppendPacket(buf, maxSize, now, c.version)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	size := buf.Len() - startLen
 	c.logShortHeaderPacket(p, ecn, size)
 	c.registerPackedShortHeaderPacket(p, ecn, now)
-	return size, nil
+	return size, p.PacketNumber, nil
 }
 
 func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, now monotime.Time) {

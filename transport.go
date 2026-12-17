@@ -94,6 +94,10 @@ type Transport struct {
 	// A failed batch is never retried as individual writes.
 	WritePacketBatch func(data []byte, addr net.Addr, stride uint16) (int, error)
 
+	// PacketWriter optionally supplies readiness and physical write results
+	// for the same virtual transport as WritePacketBatch.
+	PacketWriter *PacketWriter
+
 	// The length of the connection ID in bytes.
 	// It can be any value between 1 and 20.
 	// Due to the increased risk of collisions, it is not recommended to use connection IDs shorter than 4 bytes.
@@ -410,7 +414,7 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		}
 
 		if t.WritePacketBatch != nil && udp.IsBasic(conn) {
-			conn = &virtualConn{Conn: conn, writeBatch: t.WritePacketBatch}
+			conn = &virtualConn{Conn: conn, writeBatch: t.WritePacketBatch, writer: t.PacketWriter}
 		}
 		t.logger = utils.DefaultLogger // TODO: make this configurable
 		t.conn = conn
