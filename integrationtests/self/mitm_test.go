@@ -15,11 +15,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/wire"
-	"github.com/quic-go/quic-go/testutils"
-	"github.com/quic-go/quic-go/testutils/simnet"
+	"github.com/madebyentropy/quic-go"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/wire"
+	"github.com/madebyentropy/quic-go/testutils"
+	"github.com/madebyentropy/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/require"
 )

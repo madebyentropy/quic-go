@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/protocol"
 )
 
 const (

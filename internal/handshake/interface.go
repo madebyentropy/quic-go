@@ -6,9 +6,9 @@ import (
 	"errors"
 	"io"
 
-	"github.com/quic-go/quic-go/internal/monotime"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/wire"
+	"github.com/madebyentropy/quic-go/internal/monotime"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/wire"
 )
 
 var (

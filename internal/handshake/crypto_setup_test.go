@@ -13,12 +13,12 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/testdata"
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/internal/wire"
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/qerr"
+	"github.com/madebyentropy/quic-go/internal/testdata"
+	"github.com/madebyentropy/quic-go/internal/utils"
+	"github.com/madebyentropy/quic-go/internal/wire"
+	"github.com/madebyentropy/quic-go/quicvarint"
 
 	"github.com/stretchr/testify/require"
 )
@@ -231,7 +231,7 @@ func TestHandshake(t *testing.T) {
 
 func TestHelloRetryRequest(t *testing.T) {
 	clientConf, serverConf := getTLSConfigs()
-	serverConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	serverConf.CurvePreferences = []tls.CurveID{tls.CurveP521}
 	var helloRetryRequest bool
 	serverConf.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		helloRetryRequest = info.HelloRetryRequest

@@ -11,10 +11,10 @@ import (
 	"os"
 	"sync"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/internal/testdata"
-	"github.com/quic-go/quic-go/qlog"
+	"github.com/madebyentropy/quic-go"
+	"github.com/madebyentropy/quic-go/http3"
+	"github.com/madebyentropy/quic-go/internal/testdata"
+	"github.com/madebyentropy/quic-go/qlog"
 )
 
 func main() {

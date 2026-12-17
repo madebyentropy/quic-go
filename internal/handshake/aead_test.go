@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/qerr"
 
 	"github.com/stretchr/testify/require"
 )

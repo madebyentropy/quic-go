@@ -1,3 +1,8 @@
+> This is the [tnl](https://github.com/madebyentropy/tnl) transport fork of
+> [quic-go v0.66.0](https://github.com/quic-go/quic-go/tree/d08d86670a1b480bb81a216fb59f6a2b23e8d444).
+> Import `github.com/madebyentropy/quic-go` at a fork revision. The
+> `v0.66.0` tag and the project links below refer to upstream.
+
 <div align="center" style="margin-bottom: 15px;">
   <img src="./assets/quic-go-logo.png" width="700" height="auto">
 </div>

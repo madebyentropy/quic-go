@@ -9,9 +9,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/madebyentropy/quic-go"
+	"github.com/madebyentropy/quic-go/internal/utils"
+	"github.com/madebyentropy/quic-go/qlogwriter"
 )
 
 // GetSSLKeyLog creates a file for the TLS key log

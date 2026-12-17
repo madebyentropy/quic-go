@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/madebyentropy/quic-go"
+	"github.com/madebyentropy/quic-go/qlogwriter"
 
 	"github.com/stretchr/testify/require"
 )
