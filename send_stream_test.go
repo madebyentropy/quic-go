@@ -501,7 +501,7 @@ func TestSendStreamConnectionBlocked(t *testing.T) {
 	mockSender := NewMockStreamSender(gomock.NewController(t))
 	mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
 	newStream := func(id protocol.StreamID) *SendStream {
-		fc := newStreamFlowController(id, connFC, 0, 0, protocol.MaxByteCount, nil, nil)
+		fc := newStreamFlowController(id, connFC, 0, 0, protocol.MaxByteCount, nil)
 		return newSendStream(context.Background(), id, mockSender, fc, false)
 	}
 

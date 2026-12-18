@@ -30,6 +30,7 @@ type multipath struct {
 	lastSequence      uint64
 	retired           ConnectionStats
 	blocked           *wire.PathsBlockedFrame
+	nextAck           int // round-robin index into paths
 }
 
 type mpPath struct {
@@ -40,6 +41,8 @@ type mpPath struct {
 	stats         *utils.ConnectionStats
 	sent          ackhandler.SentPacketHandler
 	received      *ackhandler.ReceivedPacketHandler
+	unpacker      unpacker
+	packer        packer
 	mtu           *mtuFinder
 	route         *sendRoute
 	validated     bool
@@ -89,7 +92,7 @@ func newMultipath(c *Conn, keys *handshake.MultipathKeys, local, peer protocol.P
 	initial := &mpPath{
 		src: c.connIDGenerator, dest: c.connIDManager,
 		sent: c.sentPacketHandler, received: &c.receivedPacketHandler, rtt: c.rttStats,
-		mtu:   c.mtuDiscoverer,
+		unpacker: c.unpacker, packer: c.packer, mtu: c.mtuDiscoverer,
 		route: c.conn.currentRoute(), validated: true, stats: &c.connStats,
 	}
 	m := &multipath{
@@ -357,6 +360,7 @@ func (m *multipath) abandon(id protocol.PathID, now monotime.Time) error {
 
 func (m *multipath) selectPath(p *mpPath) {
 	m.preferred = p
+	m.conn.connFlowController.rttStats = p.rtt
 	m.publish()
 	m.conn.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(p.mtu.CurrentSize())))
 }
@@ -428,6 +432,9 @@ func (m *multipath) expire(now monotime.Time) error {
 		}
 		m.keys.DropPath(p.id)
 		m.paths = slices.Delete(m.paths, i, i+1)
+		if i < m.nextAck {
+			m.nextAck--
+		}
 		if p.stats != nil {
 			m.retired.addCounters(p.stats)
 			m.publish()

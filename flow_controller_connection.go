@@ -12,6 +12,8 @@ import (
 
 type connectionFlowController struct {
 	receiveFlowController
+	// The connection loop tunes both connection and stream windows using the selected path.
+	rttStats *utils.RTTStats
 
 	// Protects send-side state, which TryWriteAll can access from application goroutines.
 	sendMutex     sync.Mutex
@@ -31,8 +33,8 @@ func newConnectionFlowController(
 ) *connectionFlowController {
 	return &connectionFlowController{
 		lastBlockedAt: protocol.InvalidByteCount,
+		rttStats:      rttStats,
 		receiveFlowController: receiveFlowController{
-			rttStats:             rttStats,
 			receiveWindow:        receiveWindow,
 			receiveWindowSize:    receiveWindow,
 			maxReceiveWindowSize: maxReceiveWindow,
@@ -148,7 +150,7 @@ func (c *connectionFlowController) GetWindowUpdate(now monotime.Time) protocol.B
 	defer c.mutex.Unlock()
 
 	oldWindowSize := c.receiveWindowSize
-	offset := c.getWindowUpdate(now)
+	offset := c.getWindowUpdate(now, c.rttStats)
 	if c.logger.Debug() && oldWindowSize < c.receiveWindowSize {
 		c.logger.Debugf("Increasing receive flow control window for the connection to %d kB", c.receiveWindowSize/(1<<10))
 	}

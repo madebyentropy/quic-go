@@ -33,7 +33,6 @@ func newTestStreamFlowControllerWithWindows(
 		streamReceiveWindow,
 		protocol.MaxByteCount,
 		sendWindow,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 }

@@ -872,7 +872,7 @@ func (s *ConnectionStats) addCounters(counters *utils.ConnectionStats) {
 
 // Time when the connection should time out
 func (c *Conn) nextIdleTimeoutTime() monotime.Time {
-	idleTimeout := max(c.idleTimeout, c.maxPTO()*3)
+	idleTimeout := max(c.idleTimeout, c.pathRTT().PTO(true)*3)
 	return c.idleTimeoutStartTime().Add(idleTimeout)
 }
 
@@ -882,7 +882,7 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent {
 		return 0
 	}
-	keepAliveInterval := max(c.keepAliveInterval, c.maxPTO()*3/2)
+	keepAliveInterval := max(c.keepAliveInterval, c.pathRTT().PTO(true)*3/2)
 	return c.lastPacketReceivedTime.Add(keepAliveInterval)
 }
 
@@ -948,7 +948,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		}
 	}
 
-	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+	initialPacketSize := c.initialPathPacketSize()
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
@@ -1347,7 +1347,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, err
 	}
 	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
-	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+	initialPacketSize := c.initialPathPacketSize()
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
@@ -2268,9 +2268,30 @@ func (c *Conn) handleHandshakeDoneFrame(rcvTime monotime.Time) error {
 }
 
 func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) error {
-	acked1RTTPacket, err := c.sentPacketHandler.ReceivedAck(frame, encLevel, c.lastPacketReceivedTime)
+	sent := c.sentPacketHandler
+	var path *mpPath
+	var previousMTU protocol.ByteCount
+	if c.mp != nil && encLevel == protocol.Encryption1RTT {
+		path = c.mp.path(frame.PathID)
+		if path == nil || path.draining() {
+			return nil
+		}
+		if path.sent == nil {
+			return &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, ErrorMessage: "ACK for unused path"}
+		}
+		sent = path.sent
+		previousMTU = path.mtu.CurrentSize()
+	}
+	acked1RTTPacket, err := sent.ReceivedAck(frame, encLevel, c.lastPacketReceivedTime)
 	if err != nil {
 		return err
+	}
+	if path != nil {
+		// An ACK can confirm the key phase even after PTO recovery
+		// removed the acknowledged packet from the outstanding set.
+		if err := c.mp.keys.Acknowledge(path.id, frame.LargestAcked(), rcvTime); err != nil {
+			return err
+		}
 	}
 	if !acked1RTTPacket {
 		return nil
@@ -2284,6 +2305,15 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 		}
 	}
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
+	if path != nil {
+		if mtu := path.mtu.CurrentSize(); mtu != previousMTU {
+			path.sent.SetMaxDatagramSize(mtu)
+			if path == c.mp.preferred {
+				c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(mtu)))
+			}
+		}
+		return nil
+	}
 	if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
 		maxPayloadSize := estimateMaxPayloadSize(mtu)
@@ -2416,10 +2446,11 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	// when sending the CONNECTION_CLOSE frame.
 	// The connection ID manager removes the active stateless reset token from the packet
 	// handler map when it is closed, so we need to make sure that this happens last.
+	var connClosePacket []byte
 	if c.mp == nil {
 		defer c.connIDManager.Close()
 	} else {
-		defer c.mp.close(closeErr.immediate)
+		defer func() { c.mp.close(closeErr.immediate, connClosePacket) }()
 	}
 
 	if c.qlogger != nil {
@@ -2601,6 +2632,10 @@ func (c *Conn) applyTransportParameters() {
 	}
 }
 
+func (c *Conn) initialPathPacketSize() protocol.ByteCount {
+	return protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+}
+
 func (c *Conn) maxMTU() protocol.ByteCount {
 	p := c.peerParams.Load()
 	if p == nil || p.MaxUDPPayloadSize <= 0 {
@@ -2611,6 +2646,17 @@ func (c *Conn) maxMTU() protocol.ByteCount {
 
 func (c *Conn) triggerSending(now monotime.Time) error {
 	c.pacingDeadline = 0
+	if m := c.mp; m != nil && c.handshakeConfirmed {
+		if err := m.sendProbesAndAcks(now); err != nil || c.sendQueue.WouldBlock() {
+			return err
+		}
+		if !m.preferred.usable() {
+			return nil
+		}
+		if m.preferred.id != 0 {
+			return m.sendData(m.preferred, now)
+		}
+	}
 
 	sendMode := c.sentPacketHandler.SendMode(now)
 	switch sendMode {
@@ -2636,7 +2682,7 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 		c.blocked = blockModeCongestionLimited
 		return c.maybeSendAckOnlyPacket(now)
 	case ackhandler.SendPTOInitial, ackhandler.SendPTOHandshake, ackhandler.SendPTOAppData:
-		if err := c.sendProbePacket(sendMode, now); err != nil {
+		if err := c.sendProbePacket(sendMode, now, nil); err != nil {
 			return err
 		}
 		if c.sendQueue.WouldBlock() {
@@ -2683,7 +2729,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		ecn := c.sentPacketHandler.ECNMode(true)
 		c.logShortHeaderPacket(p, ecn, buf.Len())
 		c.registerPackedShortHeaderPacket(p, ecn, now)
-		c.sendQueue.Send(buf, 0, ecn)
+		c.queueOutgoingPacket(buf, 0, ecn)
 		// There's (likely) more data to send. Loop around again.
 		c.scheduleSending()
 		return nil
@@ -2707,7 +2753,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		//nolint:exhaustive // only need to handle pacing-related events here
 		switch c.sentPacketHandler.SendMode(now) {
 		case ackhandler.SendPacingLimited:
-			c.resetPacingDeadline()
+			c.resetPacingDeadline(c.sentPacketHandler)
 		case ackhandler.SendAny:
 			c.pacingDeadline = deadlineSendImmediately
 		}
@@ -2717,31 +2763,46 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	if c.conn.capabilities().GSO {
 		return c.sendPacketsWithGSO(now)
 	}
-	return c.sendPacketsWithoutGSO(now)
+	return c.sendPacketsWithoutGSO(now, nil)
 }
 
-func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
+func (c *Conn) sendPacketsWithoutGSO(now monotime.Time, path *mpPath) error {
+	sent := c.sentPacketHandler
+	maxSize := c.maxPacketSize()
+	if path != nil {
+		sent, maxSize = path.sent, path.mtu.CurrentSize()
+	}
 	for {
 		buf := udp.GetPacketBuffer()
-		ecn := c.sentPacketHandler.ECNMode(true)
-		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
+		ecn := sent.ECNMode(true)
+		var err error
+		if path == nil {
+			_, err = c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
+		} else {
+			_, err = c.mp.appendPacket(path, buf, maxSize, ecn, now)
+		}
+		if err != nil {
+			buf.Release()
 			if err == errNothingToPack {
-				buf.Release()
 				return nil
 			}
 			return err
 		}
 
-		c.sendQueue.Send(buf, 0, ecn)
+		if path == nil {
+			c.queueOutgoingPacket(buf, 0, ecn)
+		} else {
+			c.sendQueue.SendOnPath(buf, path.route, 0, ecn)
+		}
 
 		if c.sendQueue.WouldBlock() {
 			// keep sending if the send queue frees up before the run loop checks it
 			c.pacingDeadline = deadlineSendImmediately
 			return nil
 		}
-		sendMode := c.sentPacketHandler.SendMode(now)
+		sendMode := sent.SendMode(now)
 		if sendMode == ackhandler.SendPacingLimited {
-			c.resetPacingDeadline()
+			c.resetPacingDeadline(sent)
 			return nil
 		}
 		if sendMode != ackhandler.SendAny {
@@ -2767,6 +2828,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
 		if err != nil {
 			if err != errNothingToPack {
+				buf.Release()
 				return err
 			}
 			if buf.Len() == 0 {
@@ -2779,7 +2841,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		if !dontSendMore {
 			sendMode := c.sentPacketHandler.SendMode(now)
 			if sendMode == ackhandler.SendPacingLimited {
-				c.resetPacingDeadline()
+				c.resetPacingDeadline(c.sentPacketHandler)
 			}
 			if sendMode != ackhandler.SendAny {
 				dontSendMore = true
@@ -2798,7 +2860,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			continue
 		}
 
-		c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		c.queueOutgoingPacket(buf, uint16(maxSize), ecn)
 
 		if dontSendMore {
 			return nil
@@ -2820,8 +2882,8 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	}
 }
 
-func (c *Conn) resetPacingDeadline() {
-	deadline := c.sentPacketHandler.TimeUntilSend()
+func (c *Conn) resetPacingDeadline(sent ackhandler.SentPacketHandler) {
+	deadline := sent.TimeUntilSend()
 	if deadline.IsZero() {
 		deadline = deadlineSendImmediately
 	}
@@ -2841,6 +2903,9 @@ func (c *Conn) maybeSendAckOnlyPacket(now monotime.Time) error {
 		return c.sendPackedCoalescedPacket(packet, ecn, now)
 	}
 
+	if c.mp != nil && c.mp.ackPath(now, true) < 0 {
+		return nil
+	}
 	ecn := c.sentPacketHandler.ECNMode(true)
 	p, buf, err := c.packer.PackAckOnlyPacket(c.maxPacketSize(), now, c.version)
 	if err != nil {
@@ -2851,11 +2916,11 @@ func (c *Conn) maybeSendAckOnlyPacket(now monotime.Time) error {
 	}
 	c.logShortHeaderPacket(p, ecn, buf.Len())
 	c.registerPackedShortHeaderPacket(p, ecn, now)
-	c.sendQueue.Send(buf, 0, ecn)
+	c.queueOutgoingPacket(buf, 0, ecn)
 	return nil
 }
 
-func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) error {
+func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time, path *mpPath) error {
 	var encLevel protocol.EncryptionLevel
 	//nolint:exhaustive // We only need to handle the PTO send modes here.
 	switch sendMode {
@@ -2868,22 +2933,26 @@ func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) 
 	default:
 		return fmt.Errorf("connection BUG: unexpected send mode: %d", sendMode)
 	}
+	sent, pack, size := c.sentPacketHandler, c.packer, c.maxPacketSize()
+	if path != nil {
+		sent, pack, size = path.sent, path.packer, path.mtu.CurrentSize()
+	}
 	// Queue probe packets until we actually send out a packet,
 	// or until there are no more packets to queue.
 	var packet *coalescedPacket
 	for packet == nil {
-		if wasQueued := c.sentPacketHandler.QueueProbePacket(encLevel.PacketNumberSpace()); !wasQueued {
+		if wasQueued := sent.QueueProbePacket(encLevel.PacketNumberSpace()); !wasQueued {
 			break
 		}
 		var err error
-		packet, err = c.packer.PackPTOProbePacket(encLevel, c.maxPacketSize(), false, now, c.version)
+		packet, err = pack.PackPTOProbePacket(encLevel, size, false, now, c.version)
 		if err != nil {
 			return err
 		}
 	}
 	if packet == nil {
 		var err error
-		packet, err = c.packer.PackPTOProbePacket(encLevel, c.maxPacketSize(), true, now, c.version)
+		packet, err = pack.PackPTOProbePacket(encLevel, size, true, now, c.version)
 		if err != nil {
 			return err
 		}
@@ -2891,7 +2960,11 @@ func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) 
 	if packet == nil || (len(packet.longHdrPackets) == 0 && packet.shortHdrPacket == nil) {
 		return fmt.Errorf("connection BUG: couldn't pack %s probe packet: %v", encLevel, packet)
 	}
-	return c.sendPackedCoalescedPacket(packet, c.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket()), now)
+	if path != nil && path.id != 0 {
+		c.mp.send(path, *packet.shortHdrPacket, packet.buffer, now)
+		return nil
+	}
+	return c.sendPackedCoalescedPacket(packet, sent.ECNMode(packet.IsOnlyShortHeaderPacket()), now)
 }
 
 // appendOneShortHeaderPacket appends a new packet to the given packetBuffer.
@@ -2987,7 +3060,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 	}
 	c.connIDManager.SentPacket()
 	if c.mtuDiscoverer != nil {
-		c.sendQueue.Send(packet.buffer, 0, ecn)
+		c.queueOutgoingPacket(packet.buffer, 0, ecn)
 		return nil
 	}
 
@@ -3015,6 +3088,9 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 }
 
 func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
+	if c.mp != nil && c.mp.preferred.id != 0 {
+		return c.mp.sendClose(e)
+	}
 	var packet *coalescedPacket
 	var err error
 	if transportErr, ok := errors.AsType[*qerr.TransportError](e); ok {
@@ -3032,6 +3108,9 @@ func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
 	}
 	ecn := c.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket())
 	c.logCoalescedPacket(packet, ecn)
+	if c.mp != nil {
+		return packet.buffer.Data, c.conn.WriteOnRoute(packet.buffer.Data, c.mp.preferred.route, 0, ecn)
+	}
 	return packet.buffer.Data, c.conn.Write(packet.buffer.Data, 0, ecn)
 }
 
@@ -3110,7 +3189,6 @@ func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
 		protocol.ByteCount(c.config.InitialStreamReceiveWindow),
 		protocol.ByteCount(c.config.MaxStreamReceiveWindow),
 		initialSendWindow,
-		c.rttStats,
 		c.logger,
 	)
 }

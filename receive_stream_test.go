@@ -755,7 +755,6 @@ func TestReceiveStreamCancelReadAbandonsUnreadData(t *testing.T) {
 		protocol.MaxByteCount,
 		protocol.MaxByteCount,
 		0,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 	mockSender := NewMockStreamSender(mockCtrl)
@@ -840,7 +839,6 @@ func TestReceiveStreamResetAbandonsUnreadData(t *testing.T) {
 		protocol.MaxByteCount,
 		protocol.MaxByteCount,
 		0,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 	mockSender := NewMockStreamSender(mockCtrl)

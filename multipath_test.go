@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/madebyentropy/quic-go/internal/ackhandler"
 	"github.com/madebyentropy/quic-go/internal/handshake"
 	"github.com/madebyentropy/quic-go/internal/monotime"
 	"github.com/madebyentropy/quic-go/internal/protocol"
 	"github.com/madebyentropy/quic-go/internal/qerr"
+	"github.com/madebyentropy/quic-go/internal/utils"
 	"github.com/madebyentropy/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -111,4 +113,75 @@ func TestMultipathIndependentPreferences(t *testing.T) {
 	require.False(t, p.advertised.Backup)
 	require.True(t, first.Backup)
 	require.False(t, m.statelessReset(protocol.StatelessResetToken{77}))
+}
+
+func TestMultipathRetainsExpiredCounters(t *testing.T) {
+	m := testMultipath(t)
+	p := m.paths[1]
+	p.src = &connIDGenerator{}
+	p.rtt = utils.NewRTTStats()
+	m.preparePackets(p)
+	now := monotime.Now()
+	m.paths[0].sent.ReceivedBytes(1700, now)
+	p.sent.ReceivedBytes(1200, now)
+	require.Equal(t, uint64(1200), p.stats.BytesReceived.Load())
+	require.Equal(t, uint64(2900), m.conn.ConnectionStats().BytesReceived)
+	require.NoError(t, m.abandon(1, now))
+	require.NoError(t, m.expire(p.drainUntil))
+	require.Nil(t, m.path(1))
+	require.Equal(t, uint64(2900), m.conn.ConnectionStats().BytesReceived)
+}
+
+func TestMultipathAckRouting(t *testing.T) {
+	m := testMultipath(t)
+	now := monotime.Now()
+	zero, one := m.paths[0], m.paths[1]
+	one.received = ackhandler.NewReceivedPacketHandler(utils.DefaultLogger)
+	for _, p := range []*mpPath{zero, one} {
+		require.NoError(t, p.received.ReceivedPacket(7, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	}
+	// Neither delayed ACK warrants packing a standalone packet yet.
+	require.NoError(t, m.conn.maybeSendAckOnlyPacket(now))
+	now = now.Add(time.Second)
+	for _, p := range []*mpPath{one, zero} {
+		source := &pathAckSource{m: m, path: p}
+		ack := source.GetAckFrame(protocol.Encryption1RTT, now, true)
+		require.NotNil(t, ack)
+		require.True(t, ack.HasPathID)
+		require.Equal(t, p.id, ack.PathID)
+		require.Equal(t, protocol.PacketNumber(7), ack.LargestAcked())
+	}
+	one.drainUntil = now.Add(time.Second)
+	require.NoError(t, one.received.ReceivedPacket(8, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	require.Equal(t, 1, m.ackPath(now, true))
+	ack := (&pathAckSource{m: m, path: zero}).GetAckFrame(protocol.Encryption1RTT, now, true)
+	require.NotNil(t, ack)
+	require.Equal(t, protocol.PathID(1), ack.PathID)
+	require.Equal(t, protocol.PacketNumber(8), ack.LargestAcked())
+}
+
+func TestMultipathAckTurnsAcrossRetirement(t *testing.T) {
+	m := testMultipath(t)
+	now := monotime.Now()
+	for _, p := range m.paths[1:] {
+		p.received = ackhandler.NewReceivedPacketHandler(utils.DefaultLogger)
+	}
+	source := &pathAckSource{m: m, path: m.preferred}
+	for n, want := range []protocol.PathID{0, 1, 2, 0, 2} {
+		// Keep every path busy. Removing 1 must neither skip path 2
+		// nor let the newly granted slot inherit an ACK for path 1.
+		if n == 2 {
+			require.NoError(t, m.abandon(1, now))
+			now = m.path(1).drainUntil
+			require.NoError(t, m.expire(now))
+		}
+		for _, p := range m.paths {
+			if p.received != nil {
+				require.NoError(t, p.received.ReceivedPacket(protocol.PacketNumber(n), protocol.ECNCE, protocol.Encryption1RTT, now, true))
+			}
+		}
+		ack := source.GetAckFrame(protocol.Encryption1RTT, now, false)
+		require.NotNil(t, ack)
+		require.Equal(t, want, ack.PathID)
+	}
 }

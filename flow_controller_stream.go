@@ -30,7 +30,6 @@ func newStreamFlowController(
 	receiveWindow protocol.ByteCount,
 	maxReceiveWindow protocol.ByteCount,
 	initialSendWindow protocol.ByteCount,
-	rttStats *utils.RTTStats,
 	logger utils.Logger,
 ) *streamFlowController {
 	return &streamFlowController{
@@ -39,7 +38,6 @@ func newStreamFlowController(
 		sendWindow:    initialSendWindow,
 		lastBlockedAt: protocol.InvalidByteCount,
 		receiveFlowController: receiveFlowController{
-			rttStats:             rttStats,
 			receiveWindow:        receiveWindow,
 			receiveWindowSize:    receiveWindow,
 			maxReceiveWindowSize: maxReceiveWindow,
@@ -192,7 +190,7 @@ func (c *streamFlowController) GetWindowUpdate(now monotime.Time) protocol.ByteC
 	defer c.mutex.Unlock()
 
 	oldWindowSize := c.receiveWindowSize
-	offset := c.getWindowUpdate(now)
+	offset := c.getWindowUpdate(now, c.connection.rttStats)
 	if c.receiveWindowSize > oldWindowSize { // auto-tuning enlarged the window size
 		c.logger.Debugf("Increasing receive flow control window for stream %d to %d", c.streamID, c.receiveWindowSize)
 		c.connection.EnsureMinimumWindowSize(
