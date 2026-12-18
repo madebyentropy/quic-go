@@ -193,6 +193,11 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 				continue
 			}
 		}
+		if candidate := p.migration; candidate != nil && (candidate.route.writeErr.Load() != nil || !now.Before(candidate.probe.expires)) {
+			candidate.route.retired.Store(true)
+			p.dest.RetireConnIDForPath(migrationCID)
+			p.migration = nil
+		}
 		if p.probe == nil {
 			continue
 		}
@@ -253,11 +258,17 @@ func (m *multipath) validate(f *wire.PathResponseFrame, now monotime.Time) bool 
 	if p == nil || p.draining() {
 		return false
 	}
-	if p.probe.match(f, now) < 0 || p.opened != nil && p.opened.ctx.Err() != nil {
+	// NAT can change the return tuple. The challenge identifies the
+	// address being validated (RFC 9000 Section 8.2.3).
+	if p.migration != nil && p.migration.validate(f, now) {
+		return true
+	}
+	if m.rebinding || p.probe.match(f, now) < 0 || p.opened != nil && p.opened.ctx.Err() != nil {
 		return false
 	}
 	p.probe = nil
 	p.validated = true
+	p.issueToken = m.conn.perspective == protocol.PerspectiveServer
 	if p.handle == nil {
 		p.handle = &Path{mp: m}
 	}
@@ -271,7 +282,7 @@ func (m *multipath) validate(f *wire.PathResponseFrame, now monotime.Time) bool 
 }
 
 func (p *mpPath) canProbe(c *Conn) bool {
-	return !p.draining() && p.dest != nil && (p.validated || c.perspective == protocol.PerspectiveClient || p.unvalidatedBytes >= protocol.MinInitialPacketSize)
+	return !p.draining() && !p.cidBlocked && p.dest != nil && (p.validated || c.perspective == protocol.PerspectiveClient || p.unvalidatedBytes >= protocol.MinInitialPacketSize)
 }
 
 // Keep challenges on their original route, with the same queue limit as
