@@ -81,6 +81,7 @@ type framer struct {
 	retransmissionQueue [8]ringbuffer.RingBuffer[protocol.StreamID]
 
 	controlFrameMutex          sync.Mutex
+	mp                         *multipath
 	controlFrames              []wire.Frame
 	pathResponses              []*wire.PathResponseFrame
 	connFlowController         *connectionFlowController
@@ -312,6 +313,10 @@ func (f *framer) AppendControlFrames(
 
 	for len(f.controlFrames) > 0 {
 		frame := f.controlFrames[len(f.controlFrames)-1]
+		if f.mp != nil && f.mp.obsolete(frame) {
+			f.controlFrames = f.controlFrames[:len(f.controlFrames)-1]
+			continue
+		}
 		if cf, ok := frame.(*wire.CryptoFrame); ok {
 			if split, needsSplit := cf.MaybeSplitOffFrame(maxLen-length, v); needsSplit {
 				if split != nil {

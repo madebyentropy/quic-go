@@ -28,7 +28,7 @@ func TestMultipathPreferredPathGSOBatch(t *testing.T) {
 	p.route = &sendRoute{writer: writer, remote: m.paths[0].route.remote}
 	p.src, p.dest = &connIDGenerator{}, &connIDManager{}
 	p.rtt = utils.NewRTTStats()
-	m.preparePackets(p)
+	m.preparePackets(p, m.newUnpacker(p.id))
 	p.mtu = newMTUDiscoverer(p.rtt, mtu, protocol.MaxPacketBufferSize, nil)
 	p.validated = true
 	m.selectPath(p)

@@ -44,8 +44,11 @@ type mpPath struct {
 	migration         *pathMigration
 	issueToken        bool
 	largestNonProbing protocol.PacketNumber
+	largestAcked      protocol.PacketNumber
 	handle            *Path
 	opened            *pathRequest
+	lastPTOSend       monotime.Time
+	failure           *pathFailure
 	probe             *pathValidation
 	responses         pathResponses
 	unvalidatedBytes  protocol.ByteCount
@@ -106,7 +109,8 @@ func newMultipath(c *Conn, keys *handshake.MultipathKeys, local, peer protocol.P
 	}
 	initial := &mpPath{
 		writer: c.conn, largestNonProbing: c.largestRcvdAppData,
-		src: c.connIDGenerator, dest: c.connIDManager,
+		largestAcked: protocol.InvalidPacketNumber,
+		src:          c.connIDGenerator, dest: c.connIDManager,
 		sent: c.sentPacketHandler, received: &c.receivedPacketHandler, rtt: c.rttStats,
 		unpacker: c.unpacker, packer: c.packer, mtu: c.mtuDiscoverer,
 		route: c.conn.currentRoute(), validated: true, stats: &c.connStats,
@@ -124,6 +128,8 @@ func newMultipath(c *Conn, keys *handshake.MultipathKeys, local, peer protocol.P
 	}
 	initial.route.writer, initial.route.wake = c.conn, c.scheduleSending
 	initial.dest.queueControlFrame = func(f wire.Frame) { m.queueRetirement(initial, f) }
+	c.retransmissionQueue.mp = m
+	c.framer.mp = m
 	initial.handle = &Path{mp: m}
 	initial.updateInfo()
 	m.publish()
@@ -154,6 +160,7 @@ func (m *multipath) provision() error {
 		p.rtt = utils.NewRTTStats()
 		p.transport, p.writer = m.original, c.conn
 		p.largestNonProbing = protocol.InvalidPacketNumber
+		p.largestAcked = protocol.InvalidPacketNumber
 		p.rtt.SetMaxAckDelay(c.peerParams.Load().MaxAckDelay)
 		if err := m.keys.AddPath(id, p.rtt); err != nil {
 			return err
@@ -393,6 +400,15 @@ func (m *multipath) abandon(id protocol.PathID, code uint64, now monotime.Time) 
 	}
 	if m.preferred == p {
 		next := m.alternative(p)
+		// The client's PATH_ABANDON can overtake its PATH_RESPONSE on
+		// the new path. Section 3.4 allows the server to wait briefly.
+		// Keep the existing validation deadline and send only probes
+		// until the client proves it can receive on this path.
+		if next == nil && m.conn.perspective == protocol.PerspectiveServer {
+			if incoming := m.receiving; incoming != nil && incoming != p && incoming.probe != nil {
+				next = incoming
+			}
+		}
 		if next == nil {
 			return &qerr.TransportError{ErrorCode: qerr.NoViablePathError}
 		}
@@ -403,6 +419,7 @@ func (m *multipath) abandon(id protocol.PathID, code uint64, now monotime.Time) 
 		p.migration.route.retired.Store(true)
 		p.migration = nil
 	}
+	m.clearFailure(p)
 	p.finishOpen(ErrPathClosed)
 	p.probe, p.responses = nil, nil
 	if p.handle != nil {
@@ -492,6 +509,32 @@ func (m *multipath) alternative(exclude *mpPath) *mpPath {
 }
 
 func (p *mpPath) backup() bool { return p.status != nil && p.status.Backup }
+
+// Check both queues at packing time. A newer update can overtake one
+// that's waiting to be sent, including one already declared lost.
+func (m *multipath) obsolete(f wire.Frame) bool {
+	switch f := f.(type) {
+	case *wire.PathStatusFrame:
+		p := m.path(f.PathID)
+		return p == nil || p.draining() || p.advertised != f
+	case *wire.MaxPathIDFrame:
+		return f.MaxPathID < m.localMax
+	case *wire.PathsBlockedFrame:
+		return f.MaxPathID < m.peerMax
+	case *wire.PathCIDsBlockedFrame:
+		p := m.path(f.PathID)
+		return p == nil || p.draining() || p.dest != nil
+	case *wire.PathNewConnectionIDFrame:
+		p := m.path(f.PathID)
+		return p == nil || p.draining() || p.src == nil || p.src.activeSrcConnIDs[f.SequenceNumber] != f.ConnectionID
+	case *wire.PathRetireConnectionIDFrame:
+		p := m.path(f.PathID)
+		return p == nil || p.draining()
+	}
+	// In particular, PATH_ABANDON needs retransmission even after
+	// the associated path's draining period ends.
+	return false
+}
 
 func (m *multipath) expire(now monotime.Time) error {
 	// Deleting a slot can grant a new one at the end.
