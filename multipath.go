@@ -21,6 +21,8 @@ const maxAdditionalPaths = 8
 
 type multipath struct {
 	conn              *Conn
+	original          *Transport
+	rebinding         bool
 	keys              *handshake.MultipathKeys
 	localMax, peerMax protocol.PathID
 	issued            protocol.PathID
@@ -37,34 +39,42 @@ type multipath struct {
 }
 
 type mpPath struct {
-	handle           *Path
-	opened           *pathRequest
-	probe            *pathValidation
-	responses        pathResponses
-	unvalidatedBytes protocol.ByteCount
-	id               protocol.PathID
-	src              *connIDGenerator
-	dest             *connIDManager
-	rtt              *utils.RTTStats
-	stats            *utils.ConnectionStats
-	sent             ackhandler.SentPacketHandler
-	received         *ackhandler.ReceivedPacketHandler
-	unpacker         unpacker
-	packer           packer
-	mtu              *mtuFinder
-	route            *sendRoute
-	validated        bool
-	drainUntil       monotime.Time
-	peerAbandoned    bool
-	status           *wire.PathStatusFrame
-	advertised       *wire.PathStatusFrame
-	requestedCID     bool
-	pendingRetire    []uint64 // CID retirements waiting for peer path credit
+	transport         *Transport
+	writer            sendConn
+	migration         *pathMigration
+	issueToken        bool
+	largestNonProbing protocol.PacketNumber
+	handle            *Path
+	opened            *pathRequest
+	probe             *pathValidation
+	responses         pathResponses
+	unvalidatedBytes  protocol.ByteCount
+	id                protocol.PathID
+	src               *connIDGenerator
+	dest              *connIDManager
+	rtt               *utils.RTTStats
+	stats             *utils.ConnectionStats
+	sent              ackhandler.SentPacketHandler
+	received          *ackhandler.ReceivedPacketHandler
+	unpacker          unpacker
+	packer            packer
+	mtu               *mtuFinder
+	route             *sendRoute
+	validated         bool
+	drainUntil        monotime.Time
+	peerAbandoned     bool
+	status            *wire.PathStatusFrame
+	advertised        *wire.PathStatusFrame
+	requestedCID      bool
+	cidBlocked        bool     // established tuple needs a replacement CID
+	pendingRetire     []uint64 // CID retirements waiting for peer path credit
 }
 
 // Only publish immutable references to concurrent callers of RemoteAddr
 // and ConnectionStats. All path transitions belong to the connection loop.
 type selectedPath struct {
+	writer  sendConn
+	local   net.Addr
 	current *Path
 	paths   []*Path
 	remote  net.Addr
@@ -74,11 +84,9 @@ type selectedPath struct {
 	active  []*utils.ConnectionStats
 }
 
-const migrationCID pathID = 1
-
 func (p *mpPath) draining() bool { return !p.drainUntil.IsZero() }
 
-func (p *mpPath) usable() bool { return p.validated && !p.draining() }
+func (p *mpPath) usable() bool { return p.validated && !p.cidBlocked && !p.draining() }
 
 // The scheduler scans all paths much more often than it looks up a
 // particular ID. Keep at most nine entries, even after many replacements.
@@ -96,20 +104,26 @@ func newMultipath(c *Conn, keys *handshake.MultipathKeys, local, peer protocol.P
 	c.connIDGenerator.queueControlFrame = func(f wire.Frame) {
 		c.queueControlFrame(&wire.PathNewConnectionIDFrame{NewConnectionIDFrame: *f.(*wire.NewConnectionIDFrame)})
 	}
-	c.connIDManager.queueControlFrame = func(f wire.Frame) {
-		c.queueControlFrame(&wire.PathRetireConnectionIDFrame{SequenceNumber: f.(*wire.RetireConnectionIDFrame).SequenceNumber})
-	}
 	initial := &mpPath{
+		writer: c.conn, largestNonProbing: c.largestRcvdAppData,
 		src: c.connIDGenerator, dest: c.connIDManager,
 		sent: c.sentPacketHandler, received: &c.receivedPacketHandler, rtt: c.rttStats,
 		unpacker: c.unpacker, packer: c.packer, mtu: c.mtuDiscoverer,
 		route: c.conn.currentRoute(), validated: true, stats: &c.connStats,
 	}
+	for runner := range initial.src.connRunners {
+		if h, ok := runner.(*packetHandlerMap); ok {
+			initial.transport = (*Transport)(h)
+		}
+	}
 	m := &multipath{
+		original: initial.transport,
 		requests: make(chan *pathRequest, 1),
 		conn:     c, keys: keys, localMax: local, peerMax: peer,
 		paths: []*mpPath{initial}, preferred: initial,
 	}
+	initial.route.writer, initial.route.wake = c.conn, c.scheduleSending
+	initial.dest.queueControlFrame = func(f wire.Frame) { m.queueRetirement(initial, f) }
 	initial.handle = &Path{mp: m}
 	initial.updateInfo()
 	m.publish()
@@ -138,6 +152,8 @@ func (m *multipath) provision() error {
 		}
 		p.pendingRetire = nil
 		p.rtt = utils.NewRTTStats()
+		p.transport, p.writer = m.original, c.conn
+		p.largestNonProbing = protocol.InvalidPacketNumber
 		p.rtt.SetMaxAckDelay(c.peerParams.Load().MaxAckDelay)
 		if err := m.keys.AddPath(id, p.rtt); err != nil {
 			return err
@@ -148,6 +164,11 @@ func (m *multipath) provision() error {
 			statelessResetter: c.connIDGenerator.statelessResetter,
 			queueControlFrame: c.queueControlFrame,
 			activeSrcConnIDs:  make(map[uint64]protocol.ConnectionID),
+		}
+		// Only clients initiate paths. Wait until Probe chooses a socket
+		// before registering the client's additional connection IDs.
+		if c.perspective == protocol.PerspectiveClient {
+			p.src.connRunners = make(connRunners)
 		}
 		// Sequence zero is not implicit on additional paths. Offer one
 		// spare so the first rotation doesn't wait for a round trip.
@@ -223,30 +244,36 @@ func (m *multipath) addCID(id protocol.PathID, f *wire.NewConnectionIDFrame) err
 		}
 	}
 	if p.dest != nil {
+		if p.route != nil && f.RetirePriorTo > p.dest.activeSequenceNumber {
+			// Packets already queued for this tuple still carry the old CID.
+			p.route.retired.Store(true)
+		}
+		if p.migration != nil {
+			p.migration.reorderedCID(p.dest, f)
+		}
 		if err := p.dest.Add(f); err != nil {
 			return err
 		}
 		if len(p.pendingRetire) > 2*protocol.MaxActiveConnectionIDs {
 			return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError, ErrorMessage: "too many pending path CID retirements"}
 		}
+		if p.migration != nil {
+			if _, ok := p.dest.pathProbing[migrationCID]; !ok {
+				// Retire Prior To can arrive on any path, including in
+				// the packet that answers the candidate's challenge.
+				p.migration.route.retired.Store(true)
+				p.migration = nil
+			}
+		}
 		if len(p.dest.queue)+len(p.dest.pathProbing) >= protocol.MaxActiveConnectionIDs {
 			return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 		}
+		m.updateCIDAvailability(p)
 		return nil
 	}
 	base := m.conn.connIDManager
-	d := newConnIDManager(f.ConnectionID, base.addStatelessResetToken, base.removeStatelessResetToken, func(frame wire.Frame) {
-		seq := frame.(*wire.RetireConnectionIDFrame).SequenceNumber
-		// Path limits are directional. The offer is valid under our
-		// limit, but its retirement has to respect the peer's limit.
-		if id > m.peerMax {
-			if !slices.Contains(p.pendingRetire, seq) {
-				p.pendingRetire = append(p.pendingRetire, seq)
-			}
-			return
-		}
-		m.conn.queueControlFrame(&wire.PathRetireConnectionIDFrame{PathID: id, SequenceNumber: seq})
-	})
+	d := newConnIDManager(f.ConnectionID, base.addStatelessResetToken, base.removeStatelessResetToken,
+		func(f wire.Frame) { m.queueRetirement(p, f) })
 	d.additionalPath = true
 	d.SetStatelessResetToken(f.StatelessResetToken)
 	d.activeSequenceNumber, d.highestUsedSequenceNumber = f.SequenceNumber, f.SequenceNumber
@@ -254,6 +281,22 @@ func (m *multipath) addCID(id protocol.PathID, f *wire.NewConnectionIDFrame) err
 	d.SetHandshakeComplete()
 	p.dest = d
 	return nil
+}
+
+func (m *multipath) queueRetirement(p *mpPath, f wire.Frame) {
+	seq := f.(*wire.RetireConnectionIDFrame).SequenceNumber
+	if p.cidBlocked && seq == p.dest.activeSequenceNumber {
+		return // already retired before the replacement arrived
+	}
+	// Path limits are directional. The offer is valid under our
+	// limit, but its retirement has to respect the peer's limit.
+	if p.id > m.peerMax {
+		if !slices.Contains(p.pendingRetire, seq) {
+			p.pendingRetire = append(p.pendingRetire, seq)
+		}
+		return
+	}
+	m.conn.queueControlFrame(&wire.PathRetireConnectionIDFrame{PathID: p.id, SequenceNumber: seq})
 }
 
 func (m *multipath) retireCID(id protocol.PathID, seq uint64, dest protocol.ConnectionID, now monotime.Time) error {
@@ -356,6 +399,10 @@ func (m *multipath) abandon(id protocol.PathID, code uint64, now monotime.Time) 
 		m.selectPath(next)
 	}
 	p.drainUntil = now.Add(3 * m.keys.MaxPTO())
+	if p.migration != nil {
+		p.migration.route.retired.Store(true)
+		p.migration = nil
+	}
 	p.finishOpen(ErrPathClosed)
 	p.probe, p.responses = nil, nil
 	if p.handle != nil {
@@ -391,6 +438,13 @@ func (m *multipath) selectPath(p *mpPath) {
 func (m *multipath) publish() {
 	p := m.preferred
 	s := &selectedPath{current: p.handle, remote: p.route.remote, rtt: p.rtt, stats: p.stats, totals: m.retired}
+	if !p.usable() {
+		s.current = nil
+	}
+	if p.writer != nil {
+		s.writer = p.writer
+		s.local = localAddrForRoute(p.writer.LocalAddr(), p.route.info)
+	}
 	for _, path := range m.paths {
 		if path.usable() && path.handle != nil {
 			s.paths = append(s.paths, path.handle)

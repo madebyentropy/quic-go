@@ -1075,8 +1075,10 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 	// Process packets from the receivedPackets queue.
 	// Limit the number of packets to process to maxPacketsToProcess,
 	// so we eventually get a chance to send out an ACK when receiving a lot of packets.
-	for range maxPacketsToProcess {
-		p, path, ok := c.receivedPackets.Pop()
+	for i := range maxPacketsToProcess {
+		// With multipath both queues can stay busy indefinitely. Give
+		// the original transport a turn even while probing another one.
+		p, path, ok := c.receivedPackets.Pop(c.mp != nil && i%2 == 1)
 		if !ok {
 			return wasProcessed, nil
 		}
@@ -1244,7 +1246,7 @@ func (c *Conn) handleShortHeaderPacket(
 
 	defer func() {
 		if mp != nil {
-			c.mp.receiving = nil
+			c.mp.receiving, c.mp.rebinding = nil, false
 		}
 		// Put back the packet buffer if the packet wasn't queued for later decryption.
 		if !wasQueued {
@@ -1275,7 +1277,7 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		// Only a client can initiate a new path or change its remote
 		// address. A server can observe a NAT rebind on any path ID.
-		if c.perspective == protocol.PerspectiveClient && (mp.route == nil || !addrsEqual(mp.route.remote, p.remoteAddr)) {
+		if c.perspective == protocol.PerspectiveClient && (mp.route == nil || !addrsEqual(mp.route.remote, p.remoteAddr) || !c.mp.onTransport(mp, path)) {
 			return false, nil
 		}
 		if mp.unpacker == nil {
@@ -1331,14 +1333,14 @@ func (c *Conn) handleShortHeaderPacket(
 		if mp.id != 0 {
 			path = pathID(mp.id)
 		}
-		if mp.route == nil {
-			mp.startValidation(p.remoteAddr, p.info, p.rcvTime)
-		} else if !addrsEqual(mp.route.remote, p.remoteAddr) {
+		first := mp.route == nil
+		if !mp.observeAddress(p) {
 			return false, nil
 		}
-		if !mp.validated {
-			mp.unvalidatedBytes += 3 * p.Size()
+		if first {
+			mp.route.wake = c.scheduleSending
 		}
+		c.mp.rebinding = mp.migration != nil && mp.migration.route.matches(p)
 		if !isCoalesced {
 			mp.sent.ReceivedBytes(p.Size(), p.rcvTime)
 		}
@@ -1394,10 +1396,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, err
 	}
 	if mp != nil {
-		if pathChallenge != nil && !mp.draining() {
-			mp.responses.queue(pathChallenge)
-		}
-		return true, nil
+		return true, c.mp.finishReceive(mp, pn, isNonProbing, pathChallenge, p.rcvTime)
 	}
 	if path != activePathID && c.perspective == protocol.PerspectiveClient {
 		if h := c.pathManagerOutgoing.Load().pathForTuple(path); h != nil {
@@ -2761,7 +2760,10 @@ func (c *Conn) maxMTU() protocol.ByteCount {
 
 func (c *Conn) triggerSending(now monotime.Time) error {
 	c.pacingDeadline = 0
-	if m := c.mp; m != nil && c.handshakeConfirmed {
+	// A NAT can rebind after Finished but before HANDSHAKE_DONE arrives.
+	// Answer the server's challenge on path 0 so confirmation can reach
+	// the new address. Initiating a new path still waits for confirmation.
+	if m := c.mp; m != nil {
 		if err := m.sendProbesAndAcks(now); err != nil || c.sendQueue.WouldBlock() {
 			return err
 		}
@@ -3205,6 +3207,9 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 }
 
 func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
+	if c.mp != nil && c.mp.preferred.cidBlocked {
+		return nil, nil
+	}
 	if c.mp != nil && c.mp.preferred.id != 0 {
 		return c.mp.sendClose(e)
 	}
@@ -3439,6 +3444,9 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 
 // LocalAddr returns the local address of the QUIC connection.
 func (c *Conn) LocalAddr() net.Addr {
+	if p := c.selectedPath.Load(); p != nil {
+		return p.local
+	}
 	return c.currentSendConn().LocalAddr()
 }
 

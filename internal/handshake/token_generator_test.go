@@ -25,6 +25,20 @@ func TestTokenGeneratorNilTokens(t *testing.T) {
 	require.Nil(t, nilToken)
 }
 
+func TestPathToken(t *testing.T) {
+	g := newTokenGenerator(t)
+	a := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 4444}
+	b := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 5555}
+	raw, err := g.NewPathToken(a, []net.Addr{a, b, b}, time.Millisecond, protocol.Version1)
+	require.NoError(t, err)
+	token, err := g.DecodeToken(raw)
+	require.NoError(t, err)
+	require.Len(t, token.otherAddresses, 1)
+	require.True(t, token.ValidateRemoteAddr(a))
+	require.True(t, token.ValidateRemoteAddr(&net.UDPAddr{IP: b.IP, Port: 6666}))
+	require.False(t, token.ValidateRemoteAddr(&net.UDPAddr{IP: net.ParseIP("2001:db8::2")}))
+}
+
 func TestTokenGeneratorValidToken(t *testing.T) {
 	tokenGen := newTokenGenerator(t)
 

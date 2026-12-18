@@ -62,6 +62,14 @@ func (c *wrappedConn) destroy(e error) {
 	}
 }
 
+func (c *wrappedConn) transportClosed(t *Transport, e error) {
+	if c.testHooks == nil {
+		c.Conn.transportClosed(t, e)
+		return
+	}
+	c.destroy(e)
+}
+
 func (c *wrappedConn) handlePacket(p receivedPacket) {
 	if c.testHooks == nil {
 		c.pathReceiver.handlePacket(p)

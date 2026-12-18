@@ -15,6 +15,7 @@ type newConnID struct {
 	SequenceNumber      uint64
 	ConnectionID        protocol.ConnectionID
 	StatelessResetToken protocol.StatelessResetToken
+	resetTokenPending   bool
 }
 
 type connIDManager struct {
@@ -93,8 +94,7 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 				h.queueControlFrame(&wire.RetireConnectionIDFrame{
 					SequenceNumber: entry.SequenceNumber,
 				})
-				h.removeStatelessResetToken(entry.StatelessResetToken)
-				delete(h.pathProbing, id)
+				h.removeProbingConnID(id, entry)
 			}
 		}
 	}
@@ -232,10 +232,9 @@ func (h *connIDManager) Close() {
 
 	h.closed = true
 	h.removeActiveResetToken()
-	for _, entry := range h.pathProbing {
-		h.removeStatelessResetToken(entry.StatelessResetToken)
+	for id, entry := range h.pathProbing {
+		h.removeProbingConnID(id, entry)
 	}
-	clear(h.pathProbing)
 }
 
 // is called when the server performs a Retry
@@ -293,6 +292,10 @@ func (h *connIDManager) SetHandshakeComplete() {
 // When called with the same pathID, it will return the same connection ID,
 // unless the peer requested that this connection ID be retired.
 func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool) {
+	return h.reserveConnIDForPath(id, false)
+}
+
+func (h *connIDManager) reserveConnIDForPath(id pathID, delayToken bool) (protocol.ConnectionID, bool) {
 	h.pathMx.Lock()
 	defer h.pathMx.Unlock()
 
@@ -314,9 +317,12 @@ func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool
 	}
 	front := h.queue[0]
 	h.queue = h.queue[1:]
+	front.resetTokenPending = delayToken
 	h.pathProbing[id] = front
 	h.highestUsedSequenceNumber = front.SequenceNumber
-	h.addStatelessResetToken(front.StatelessResetToken)
+	if !delayToken {
+		h.addStatelessResetToken(front.StatelessResetToken)
+	}
 	return front.ConnectionID, true
 }
 
@@ -331,7 +337,13 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: entry.SequenceNumber,
 	})
-	h.removeStatelessResetToken(entry.StatelessResetToken)
+	h.removeProbingConnID(pathID, entry)
+}
+
+func (h *connIDManager) removeProbingConnID(pathID pathID, entry newConnID) {
+	if !entry.resetTokenPending {
+		h.removeStatelessResetToken(entry.StatelessResetToken)
+	}
 	delete(h.pathProbing, pathID)
 }
 
@@ -368,7 +380,7 @@ func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessRese
 	}
 	if h.pathProbing != nil {
 		for _, entry := range h.pathProbing {
-			if entry.StatelessResetToken == token {
+			if !entry.resetTokenPending && entry.StatelessResetToken == token {
 				return true
 			}
 		}
