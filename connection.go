@@ -897,7 +897,7 @@ func (c *Conn) nextIdleTimeoutTime() monotime.Time {
 // Time when the next keep-alive packet should be sent.
 // It returns a zero time if no keep-alive should be sent.
 func (c *Conn) nextKeepAliveTime() monotime.Time {
-	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent {
+	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent || (c.mp != nil && !c.mp.preferred.usable()) {
 		return 0
 	}
 	keepAliveInterval := max(c.keepAliveInterval, c.pathRTT().PTO(true)*3/2)
@@ -1273,7 +1273,7 @@ func (c *Conn) handleShortHeaderPacket(
 	var firstPacket *packetUnpacker
 	if c.mp != nil {
 		mp = c.mp.incoming(destConnID)
-		if mp == nil || (mp.draining() && mp.unpacker == nil) {
+		if mp == nil || mp.disabled || (mp.draining() && mp.unpacker == nil) {
 			return false, nil
 		}
 		// Only a client can initiate a new path or change its remote
@@ -3220,7 +3220,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 }
 
 func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
-	if c.mp != nil && c.mp.preferred.cidBlocked {
+	if c.mp != nil && (c.mp.preferred.disabled || c.mp.preferred.cidBlocked) {
 		return nil, nil
 	}
 	if c.mp != nil && c.mp.preferred.id != 0 {

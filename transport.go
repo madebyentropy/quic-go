@@ -462,9 +462,10 @@ func (t *Transport) runSendQueue() {
 }
 
 // Close stops listening for UDP datagrams on [Transport.Conn].
-// Multipath connections with a validated alternative on another Transport
-// can continue on that path. Other connections terminate abruptly, without
-// sending a CONNECTION_CLOSE to the peer.
+// Multipath clients can continue on a validated path on another Transport.
+// A client that called [Path.Disable] on all paths using this Transport
+// can also wait for a new path. Other connections terminate abruptly,
+// without sending a CONNECTION_CLOSE to the peer.
 //
 // If a server was started, it will be closed as well.
 // It is not possible to start any new server or dial new connections after that.
