@@ -116,6 +116,7 @@ type Event struct {
 	Kind                EventKind
 	Data                []byte
 	TransportParameters *wire.TransportParameters
+	Multipath           *MultipathKeys
 }
 
 // CryptoSetup handles the handshake and protecting / unprotecting packets

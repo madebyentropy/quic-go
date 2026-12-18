@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/madebyentropy/quic-go/internal/monotime"
@@ -45,19 +46,13 @@ type updatableAEAD struct {
 
 	// Time when the keys should be dropped. Keys are dropped on the next call to Open().
 	prevRcvAEADExpiry monotime.Time
-	prevRcvAEAD       cipher.AEAD
-
-	lowestRcvdWithCurrentKey protocol.PacketNumber
-	firstSentWithCurrentKey  protocol.PacketNumber
-	numRcvdWithCurrentKey    uint64
-	numSentWithCurrentKey    uint64
-	rcvAEAD                  cipher.AEAD
-	sendAEAD                 cipher.AEAD
+	pathCrypto
+	mp                    *MultipathKeys
+	numRcvdWithCurrentKey uint64
+	numSentWithCurrentKey uint64
 	// caches cipher.AEAD.Overhead(). This speeds up calls to Overhead().
 	aeadOverhead int
 
-	nextRcvAEAD           cipher.AEAD
-	nextSendAEAD          cipher.AEAD
 	nextRcvTrafficSecret  []byte
 	nextSendTrafficSecret []byte
 
@@ -80,14 +75,16 @@ var (
 
 func newUpdatableAEAD(rttStats *utils.RTTStats, qlogger qlogwriter.Recorder, logger utils.Logger, version protocol.Version) *updatableAEAD {
 	return &updatableAEAD{
-		firstPacketNumber:        protocol.InvalidPacketNumber,
-		largestAcked:             protocol.InvalidPacketNumber,
-		lowestRcvdWithCurrentKey: protocol.InvalidPacketNumber,
-		firstSentWithCurrentKey:  protocol.InvalidPacketNumber,
-		rttStats:                 rttStats,
-		qlogger:                  qlogger,
-		logger:                   logger,
-		version:                  version,
+		firstPacketNumber: protocol.InvalidPacketNumber,
+		largestAcked:      protocol.InvalidPacketNumber,
+		pathCrypto: pathCrypto{
+			lowestRcvdWithCurrentKey: protocol.InvalidPacketNumber,
+			firstSentWithCurrentKey:  protocol.InvalidPacketNumber,
+		},
+		rttStats: rttStats,
+		qlogger:  qlogger,
+		logger:   logger,
+		version:  version,
 	}
 }
 
@@ -108,22 +105,27 @@ func (a *updatableAEAD) rollKeys() {
 	}
 
 	a.keyPhase++
-	a.lowestRcvdWithCurrentKey = protocol.InvalidPacketNumber
-	a.firstSentWithCurrentKey = protocol.InvalidPacketNumber
 	a.numRcvdWithCurrentKey = 0
 	a.numSentWithCurrentKey = 0
-	a.prevRcvAEAD = a.rcvAEAD
-	a.rcvAEAD = a.nextRcvAEAD
-	a.sendAEAD = a.nextSendAEAD
+	a.roll()
+	if a.mp != nil {
+		a.mp.roll()
+	}
 
 	a.nextRcvTrafficSecret = a.getNextTrafficSecret(a.suite.Hash, a.nextRcvTrafficSecret)
 	a.nextSendTrafficSecret = a.getNextTrafficSecret(a.suite.Hash, a.nextSendTrafficSecret)
 	a.nextRcvAEAD = createAEAD(a.suite, a.nextRcvTrafficSecret, a.version)
 	a.nextSendAEAD = createAEAD(a.suite, a.nextSendTrafficSecret, a.version)
+	if a.mp != nil {
+		a.mp.prepareNext()
+	}
 }
 
 func (a *updatableAEAD) startKeyDropTimer(now monotime.Time) {
 	d := 3 * a.rttStats.PTO(true)
+	if a.mp != nil {
+		d = 3 * a.mp.MaxPTO()
+	}
 	a.logger.Debugf("Starting key drop timer to drop key phase %d (in %s)", a.keyPhase-1, d)
 	a.prevRcvAEADExpiry = now.Add(d)
 }
@@ -140,6 +142,9 @@ func (a *updatableAEAD) getNextTrafficSecret(hash crypto.Hash, ts []byte) []byte
 // For the client, this function is called before SetWriteKey.
 // For the server, this function is called after SetWriteKey.
 func (a *updatableAEAD) SetReadKey(suite cipherSuite, trafficSecret []byte) {
+	if a.mp != nil {
+		a.mp.readSecret = slices.Clone(trafficSecret)
+	}
 	a.rcvAEAD = createAEAD(suite, trafficSecret, a.version)
 	a.headerDecrypter = newHeaderProtector(suite, trafficSecret, false, a.version)
 	if a.suite.ID == 0 { // suite is not set yet
@@ -154,6 +159,9 @@ func (a *updatableAEAD) SetReadKey(suite cipherSuite, trafficSecret []byte) {
 // For the client, this function is called after SetReadKey.
 // For the server, this function is called before SetReadKey.
 func (a *updatableAEAD) SetWriteKey(suite cipherSuite, trafficSecret []byte) {
+	if a.mp != nil {
+		a.mp.writeSecret = slices.Clone(trafficSecret)
+	}
 	a.sendAEAD = createAEAD(suite, trafficSecret, a.version)
 	a.headerEncrypter = newHeaderProtector(suite, trafficSecret, false, a.version)
 	if a.suite.ID == 0 { // suite is not set yet
@@ -173,24 +181,27 @@ func (a *updatableAEAD) setAEADParameters(aead cipher.AEAD, suite cipherSuite) {
 }
 
 func (a *updatableAEAD) Open(dst, src []byte, rcvTime monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
-	dec, err := a.open(dst, src, rcvTime, pn, kp, ad)
-	if err == ErrDecryptionFailed {
-		a.invalidPacketCount++
-		// RFC 9001, Section 6.6 counts failures across all keys.
-		// To avoid sharing a counter with the long header openers, we subtract their limits:
-		// Initial (twice, after a Retry), Handshake and 0-RTT.
-		// Closing earlier than required doesn't matter in practice:
-		// an attacker still needs more than 2^35 forged packets.
-		if a.invalidPacketCount >= a.suite.IntegrityLimit()-4*protocol.InvalidPacketLimitLongHeader {
-			return nil, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached}
-		}
-	}
-	return dec, err
+	return a.open(&a.pathCrypto, dst, src, rcvTime, pn, kp, ad)
 }
 
-func (a *updatableAEAD) open(dst, src []byte, rcvTime monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
+func (a *updatableAEAD) decryptionFailed() error {
+	a.invalidPacketCount++
+	// RFC 9001 Section 6.6 counts failures across all paths and keys. Reserve the
+	// long header limits: Initial (twice after Retry), Handshake and 0-RTT.
+	if a.invalidPacketCount >= a.suite.IntegrityLimit()-4*protocol.InvalidPacketLimitLongHeader {
+		return &qerr.TransportError{ErrorCode: qerr.AEADLimitReached}
+	}
+	return ErrDecryptionFailed
+}
+
+func (a *updatableAEAD) open(p *pathCrypto, dst, src []byte, rcvTime monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
 	if a.prevRcvAEAD != nil && !a.prevRcvAEADExpiry.IsZero() && rcvTime.After(a.prevRcvAEADExpiry) {
 		a.prevRcvAEAD = nil
+		if a.mp != nil {
+			for _, path := range a.mp.paths {
+				path.keys.prevRcvAEAD = nil
+			}
+		}
 		a.logger.Debugf("Dropping key phase %d", a.keyPhase-1)
 		a.prevRcvAEADExpiry = 0
 		if a.qlogger != nil {
@@ -206,24 +217,35 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime monotime.Time, pn protocol
 	}
 	binary.BigEndian.PutUint64(a.nonceBuf[:], uint64(pn))
 	if kp != a.keyPhase.Bit() {
-		if a.keyPhase > 0 && a.lowestRcvdWithCurrentKey == protocol.InvalidPacketNumber || pn < a.lowestRcvdWithCurrentKey {
-			if a.prevRcvAEAD == nil {
+		noCurrent := p.lowestRcvdWithCurrentKey == protocol.InvalidPacketNumber
+		if a.mp != nil && noCurrent && p.prevRcvAEAD != nil && a.numSentWithCurrentKey > 0 {
+			// An idle path can skip a phase. Try the reordered packet without
+			// overwriting the ciphertext needed for the next-key attempt.
+			dec, err := p.prevRcvAEAD.Open(nil, a.nonceBuf[:], src, ad)
+			if err == nil {
+				return append(dst, dec...), nil
+			}
+			if err := a.decryptionFailed(); err != ErrDecryptionFailed {
+				return nil, err
+			}
+		} else if (a.mp == nil && a.keyPhase > 0 && noCurrent) || pn < p.lowestRcvdWithCurrentKey || (noCurrent && p.prevRcvAEAD != nil) {
+			if p.prevRcvAEAD == nil {
 				return nil, ErrKeysDropped
 			}
 			// we updated the key, but the peer hasn't updated yet
-			dec, err := a.prevRcvAEAD.Open(dst, a.nonceBuf[:], src, ad)
+			dec, err := p.prevRcvAEAD.Open(dst, a.nonceBuf[:], src, ad)
 			if err != nil {
-				err = ErrDecryptionFailed
+				return nil, a.decryptionFailed()
 			}
-			return dec, err
+			return dec, nil
 		}
 		// try opening the packet with the next key phase
-		dec, err := a.nextRcvAEAD.Open(dst, a.nonceBuf[:], src, ad)
+		dec, err := p.nextRcvAEAD.Open(dst, a.nonceBuf[:], src, ad)
 		if err != nil {
-			return nil, ErrDecryptionFailed
+			return nil, a.decryptionFailed()
 		}
 		// Opening succeeded. Check if the peer was allowed to update.
-		if a.keyPhase > 0 && a.firstSentWithCurrentKey == protocol.InvalidPacketNumber {
+		if a.keyPhase > 0 && a.numSentWithCurrentKey == 0 {
 			return nil, &qerr.TransportError{
 				ErrorCode:    qerr.KeyUpdateError,
 				ErrorMessage: "keys updated too quickly",
@@ -246,42 +268,49 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime monotime.Time, pn protocol
 				KeyPhase: a.keyPhase,
 			})
 		}
-		a.lowestRcvdWithCurrentKey = pn
+		p.lowestRcvdWithCurrentKey = pn
+		// Ordinary QUIC starts its next interval after the triggering
+		// packet. Multipath counts it toward the shared limit on all paths.
+		if a.mp != nil {
+			a.numRcvdWithCurrentKey++
+		}
 		return dec, err
 	}
 	// The AEAD we're using here will be the qtls.aeadAESGCM13.
 	// It uses the nonce provided here and XOR it with the IV.
-	dec, err := a.rcvAEAD.Open(dst, a.nonceBuf[:], src, ad)
+	dec, err := p.rcvAEAD.Open(dst, a.nonceBuf[:], src, ad)
 	if err != nil {
-		return dec, ErrDecryptionFailed
+		return nil, a.decryptionFailed()
 	}
 	a.numRcvdWithCurrentKey++
-	if a.lowestRcvdWithCurrentKey == protocol.InvalidPacketNumber {
+	if p.lowestRcvdWithCurrentKey == protocol.InvalidPacketNumber {
 		// We initiated the key updated, and now we received the first packet protected with the new key phase.
 		// Therefore, we are certain that the peer rolled its keys as well. Start a timer to drop the old keys.
-		if a.keyPhase > 0 {
+		if a.keyPhase > 0 && a.numRcvdWithCurrentKey == 1 {
 			a.logger.Debugf("Peer confirmed key update to phase %d", a.keyPhase)
 			a.startKeyDropTimer(rcvTime)
 		}
-		a.lowestRcvdWithCurrentKey = pn
+		p.lowestRcvdWithCurrentKey = pn
 	} else {
-		a.lowestRcvdWithCurrentKey = min(a.lowestRcvdWithCurrentKey, pn)
+		p.lowestRcvdWithCurrentKey = min(p.lowestRcvdWithCurrentKey, pn)
 	}
 	return dec, err
 }
 
 func (a *updatableAEAD) Seal(dst, src []byte, pn protocol.PacketNumber, ad []byte) []byte {
-	if a.firstSentWithCurrentKey == protocol.InvalidPacketNumber {
-		a.firstSentWithCurrentKey = pn
+	a.prepareSeal(&a.pathCrypto, pn)
+	return a.sendAEAD.Seal(dst, a.nonceBuf[:], src, ad)
+}
+
+func (a *updatableAEAD) prepareSeal(p *pathCrypto, pn protocol.PacketNumber) {
+	if p.firstSentWithCurrentKey == protocol.InvalidPacketNumber {
+		p.firstSentWithCurrentKey = pn
 	}
 	if a.firstPacketNumber == protocol.InvalidPacketNumber {
 		a.firstPacketNumber = pn
 	}
 	a.numSentWithCurrentKey++
 	binary.BigEndian.PutUint64(a.nonceBuf[:], uint64(pn))
-	// The AEAD we're using here will be the qtls.aeadAESGCM13.
-	// It uses the nonce provided here and XOR it with the IV.
-	return a.sendAEAD.Seal(dst, a.nonceBuf[:], src, ad)
 }
 
 func (a *updatableAEAD) SetLargestAcked(pn protocol.PacketNumber) error {
@@ -304,6 +333,9 @@ func (a *updatableAEAD) updateAllowed() bool {
 	if !a.handshakeConfirmed {
 		return false
 	}
+	if a.mp != nil && a.keyPhase > 0 {
+		return a.mp.updateAllowed(monotime.Now())
+	}
 	// the first key update is allowed as soon as the handshake is confirmed
 	return a.keyPhase == 0 ||
 		// Subsequent key updates are allowed as soon as a packet sent with the current keys was acknowledged.
@@ -315,20 +347,17 @@ func (a *updatableAEAD) updateAllowed() bool {
 }
 
 func (a *updatableAEAD) shouldInitiateKeyUpdate() bool {
-	if !a.updateAllowed() {
-		return false
-	}
 	// Initiate the first key update shortly after the handshake, in order to exercise the key update mechanism.
 	if a.keyPhase == 0 {
 		if a.numRcvdWithCurrentKey >= FirstKeyUpdateInterval || a.numSentWithCurrentKey >= FirstKeyUpdateInterval {
-			return true
+			return a.updateAllowed()
 		}
 	}
-	if a.numRcvdWithCurrentKey >= keyUpdateInterval.Load() {
+	if a.numRcvdWithCurrentKey >= keyUpdateInterval.Load() && a.updateAllowed() {
 		a.logger.Debugf("Received %d packets with current key phase. Initiating key update to the next key phase: %d", a.numRcvdWithCurrentKey, a.keyPhase+1)
 		return true
 	}
-	if a.numSentWithCurrentKey >= keyUpdateInterval.Load() {
+	if a.numSentWithCurrentKey >= keyUpdateInterval.Load() && a.updateAllowed() {
 		a.logger.Debugf("Sent %d packets with current key phase. Initiating key update to the next key phase: %d", a.numSentWithCurrentKey, a.keyPhase+1)
 		return true
 	}
