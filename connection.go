@@ -1246,7 +1246,7 @@ func (c *Conn) handleShortHeaderPacket(
 
 	defer func() {
 		if mp != nil {
-			c.mp.receiving = nil
+			c.mp.receiving, c.mp.rebinding = nil, false
 		}
 		// Put back the packet buffer if the packet wasn't queued for later decryption.
 		if !wasQueued {
@@ -1333,15 +1333,14 @@ func (c *Conn) handleShortHeaderPacket(
 		if mp.id != 0 {
 			path = pathID(mp.id)
 		}
-		if mp.route == nil {
-			mp.startValidation(p.remoteAddr, p.info, p.rcvTime)
-			mp.route.wake = c.scheduleSending
-		} else if !addrsEqual(mp.route.remote, p.remoteAddr) {
+		first := mp.route == nil
+		if !mp.observeAddress(p) {
 			return false, nil
 		}
-		if !mp.validated {
-			mp.unvalidatedBytes += 3 * p.Size()
+		if first {
+			mp.route.wake = c.scheduleSending
 		}
+		c.mp.rebinding = mp.migration != nil && mp.migration.route.matches(p)
 		if !isCoalesced {
 			mp.sent.ReceivedBytes(p.Size(), p.rcvTime)
 		}
@@ -1397,10 +1396,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, err
 	}
 	if mp != nil {
-		if pathChallenge != nil && !mp.draining() {
-			mp.responses.queue(pathChallenge)
-		}
-		return true, nil
+		return true, c.mp.finishReceive(mp, pn, isNonProbing, pathChallenge, p.rcvTime)
 	}
 	if path != activePathID && c.perspective == protocol.PerspectiveClient {
 		if h := c.pathManagerOutgoing.Load().pathForTuple(path); h != nil {
@@ -2764,7 +2760,10 @@ func (c *Conn) maxMTU() protocol.ByteCount {
 
 func (c *Conn) triggerSending(now monotime.Time) error {
 	c.pacingDeadline = 0
-	if m := c.mp; m != nil && c.handshakeConfirmed {
+	// A NAT can rebind after Finished but before HANDSHAKE_DONE arrives.
+	// Answer the server's challenge on path 0 so confirmation can reach
+	// the new address. Initiating a new path still waits for confirmation.
+	if m := c.mp; m != nil {
 		if err := m.sendProbesAndAcks(now); err != nil || c.sendQueue.WouldBlock() {
 			return err
 		}
@@ -3208,6 +3207,9 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 }
 
 func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
+	if c.mp != nil && c.mp.preferred.cidBlocked {
+		return nil, nil
+	}
 	if c.mp != nil && c.mp.preferred.id != 0 {
 		return c.mp.sendClose(e)
 	}

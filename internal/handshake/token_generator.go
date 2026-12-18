@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/madebyentropy/quic-go/internal/protocol"
@@ -23,6 +24,7 @@ type Token struct {
 	SentTime          time.Time
 	Version           protocol.Version
 	encodedRemoteAddr []byte
+	otherAddresses    [][]byte
 	// only set for tokens sent in NEW_TOKEN frames
 	RTT time.Duration
 	// only set for retry tokens
@@ -32,14 +34,16 @@ type Token struct {
 
 // ValidateRemoteAddr validates the address, but does not check expiration
 func (t *Token) ValidateRemoteAddr(addr net.Addr) bool {
-	return bytes.Equal(encodeRemoteAddr(addr), t.encodedRemoteAddr)
+	b := encodeRemoteAddr(addr)
+	return bytes.Equal(b, t.encodedRemoteAddr) || slices.ContainsFunc(t.otherAddresses, func(a []byte) bool { return bytes.Equal(b, a) })
 }
 
 // The first byte of the token plaintext.
 // Use new values when changing the plaintext format.
 const (
-	tokenTypeRetry    byte = 1
-	tokenTypeNewToken byte = 2
+	tokenTypeRetry     byte = 1
+	tokenTypeNewToken  byte = 2
+	tokenTypePathToken byte = 3
 )
 
 // A TokenGenerator generates tokens
@@ -75,6 +79,32 @@ func (g *TokenGenerator) NewToken(raddr net.Addr, rtt time.Duration, v protocol.
 	return g.tokenProtector.NewToken(b)
 }
 
+// NewPathToken also validates the client's other validated IP addresses.
+// Keep the ordinary format for a single IP, including NAT port changes.
+func (g *TokenGenerator) NewPathToken(addr net.Addr, others []net.Addr, rtt time.Duration, v protocol.Version) ([]byte, error) {
+	primary, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return g.NewToken(addr, rtt, v)
+	}
+	seen := map[string]bool{primary.IP.String(): true}
+	var extra []byte
+	for _, a := range others {
+		udp, ok := a.(*net.UDPAddr)
+		if !ok || seen[udp.IP.String()] || udp.IP.To16() == nil {
+			continue
+		}
+		seen[udp.IP.String()] = true
+		extra = appendLengthPrefixed(extra, encodeRemoteAddr(udp))
+	}
+	if len(extra) == 0 {
+		return g.NewToken(addr, rtt, v)
+	}
+	us := uint64(rtt.Microseconds())
+	b := newTokenPlaintext(tokenTypePathToken, addr, v, quicvarint.Len(us)+len(extra))
+	b = quicvarint.Append(b, us)
+	return g.tokenProtector.NewToken(append(b, extra...))
+}
+
 // DecodeToken decodes a token
 func (g *TokenGenerator) DecodeToken(encrypted []byte) (*Token, error) {
 	// if the client didn't send any token, DecodeToken will be called with a nil-slice
@@ -90,7 +120,7 @@ func (g *TokenGenerator) DecodeToken(encrypted []byte) (*Token, error) {
 		return nil, fmt.Errorf("token too short: %d", len(data))
 	}
 	typ := data[0]
-	if typ != tokenTypeRetry && typ != tokenTypeNewToken {
+	if typ != tokenTypeRetry && typ != tokenTypeNewToken && typ != tokenTypePathToken {
 		return nil, fmt.Errorf("unknown token type: %d", typ)
 	}
 	token := &Token{
@@ -119,6 +149,18 @@ func (g *TokenGenerator) DecodeToken(encrypted []byte) (*Token, error) {
 		}
 		token.RTT = time.Duration(rtt) * time.Microsecond
 		b = b[l:]
+		if typ == tokenTypePathToken {
+			for len(b) > 0 {
+				addr, b, err = parseLengthPrefixed(b)
+				if err != nil {
+					return nil, err
+				}
+				if (len(addr) != net.IPv4len+1 && len(addr) != net.IPv6len+1) || addr[0] != tokenPrefixIP {
+					return nil, fmt.Errorf("invalid path token address")
+				}
+				token.otherAddresses = append(token.otherAddresses, addr)
+			}
+		}
 	}
 	if len(b) != 0 {
 		return nil, fmt.Errorf("rest when unpacking token: %d", len(b))

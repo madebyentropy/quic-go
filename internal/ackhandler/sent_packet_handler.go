@@ -1293,8 +1293,9 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.setLossDetectionTimer(now)
 }
 
-// AbandonPath returns outstanding information to the connection once. No
-// future ACK, PTO or loss timer can make progress on this packet number space.
+// AbandonPath returns outstanding information to the connection once and
+// cancels pending probes. Packet numbers keep increasing if a blocked path
+// becomes usable again.
 func (h *sentPacketHandler) AbandonPath() {
 	// Migration keeps the packet number space and its pending PTO.
 	// Only abandoning a path cancels its recovery timers.

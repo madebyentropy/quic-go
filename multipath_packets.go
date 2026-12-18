@@ -153,7 +153,7 @@ func (m *multipath) deadline(deadline monotime.Time) monotime.Time {
 		}
 	}
 	for _, p := range m.paths {
-		if p.received != nil {
+		if p.received != nil && m.preferred.usable() {
 			include(p.received.GetAlarmTimeout())
 		}
 		if p.draining() {
@@ -165,6 +165,12 @@ func (m *multipath) deadline(deadline monotime.Time) monotime.Time {
 			include(v.expires)
 			if v.sent < len(v.challenges) && p.canProbe(m.conn) {
 				include(v.retry)
+			}
+		}
+		if candidate := p.migration; candidate != nil {
+			include(candidate.probe.expires)
+			if candidate.canChallenge() {
+				include(candidate.probe.retry)
 			}
 		}
 	}
@@ -186,8 +192,15 @@ func (m *multipath) tick(now monotime.Time) error {
 		if timeout.IsZero() || timeout.After(now) {
 			continue
 		}
-		if _, err := p.sent.OnPathLossDetectionTimeout(now); err != nil {
+		sent, err := p.sent.OnPathLossDetectionTimeout(now)
+		if err != nil {
 			return err
+		}
+		if !sent.IsZero() && p.cidBlocked {
+			// No probe can leave on the retired tuple. Return the whole
+			// flight to the selected path on the first data PTO, rather
+			// than backing off once per packet. Keep the path ID and keys.
+			p.sent.AbandonPath()
 		}
 	}
 	return nil
@@ -197,6 +210,11 @@ func (m *multipath) tick(now monotime.Time) error {
 func (m *multipath) sendProbesAndAcks(now monotime.Time) error {
 	c := m.conn
 	for _, p := range m.paths {
+		if p.migration != nil {
+			if err := m.probeMigration(p, now); err != nil || c.sendQueue.WouldBlock() {
+				return err
+			}
+		}
 		if p.probe != nil || len(p.responses) > 0 {
 			if err := m.sendValidation(p, now); err != nil || c.sendQueue.WouldBlock() {
 				return err
