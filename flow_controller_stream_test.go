@@ -25,7 +25,6 @@ func TestStreamFlowControlReceiving(t *testing.T) {
 		100,
 		protocol.MaxByteCount,
 		protocol.MaxByteCount,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 
@@ -58,7 +57,6 @@ func TestStreamFlowControllerFinalOffset(t *testing.T) {
 			protocol.MaxByteCount,
 			protocol.MaxByteCount,
 			protocol.MaxByteCount,
-			utils.NewRTTStats(),
 			utils.DefaultLogger,
 		)
 	}
@@ -118,7 +116,6 @@ func TestStreamAbandoning(t *testing.T) {
 		60,
 		protocol.MaxByteCount,
 		100,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 
@@ -149,7 +146,6 @@ func TestStreamSendWindow(t *testing.T) {
 		protocol.MaxByteCount,
 		protocol.MaxByteCount,
 		100,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 	// first, we're limited by the stream flow controller
@@ -190,7 +186,6 @@ func TestStreamFlowControllerTryAddBytesSent(t *testing.T) {
 		protocol.MaxByteCount,
 		protocol.MaxByteCount,
 		100,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 
@@ -212,7 +207,6 @@ func TestStreamWindowUpdate(t *testing.T) {
 		100,
 		100,
 		protocol.MaxByteCount,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 	require.Zero(t, fc.GetWindowUpdate(monotime.Now()))
@@ -253,7 +247,6 @@ func TestStreamConnectionWindowUpdate(t *testing.T) {
 		1000,
 		protocol.MaxByteCount,
 		protocol.MaxByteCount,
-		utils.NewRTTStats(),
 		utils.DefaultLogger,
 	)
 
@@ -283,7 +276,6 @@ func TestStreamWindowAutoTuning(t *testing.T) {
 		100, // initial send window
 		399, // max send window
 		protocol.MaxByteCount,
-		rttStats,
 		utils.DefaultLogger,
 	)
 
@@ -296,7 +288,7 @@ func TestStreamWindowAutoTuning(t *testing.T) {
 	// one initial stream window size added
 	require.Equal(t, protocol.ByteCount(51+100), fc.GetWindowUpdate(now))
 	// one initial connection window size added
-	require.Equal(t, protocol.ByteCount(51+150), connFC.getWindowUpdate(now))
+	require.Equal(t, protocol.ByteCount(51+150), connFC.GetWindowUpdate(now))
 
 	// data consumption is fast enough, window size is increased
 	now = now.Add(2 * time.Second)

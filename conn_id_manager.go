@@ -25,6 +25,8 @@ type connIDManager struct {
 	pathProbing               map[pathID]newConnID // initialized lazily
 
 	handshakeComplete         bool
+	additionalPath            bool
+	resetTokenPending         bool
 	activeSequenceNumber      uint64
 	highestRetired            uint64 // the highest Retire Prior To value received
 	activeConnectionID        protocol.ConnectionID
@@ -189,7 +191,25 @@ func (h *connIDManager) updateConnectionID() {
 	h.queue = h.queue[1:]
 	h.highestUsedSequenceNumber = front.SequenceNumber
 	h.replaceActiveConnectionID(front)
-	h.addStatelessResetToken(front.StatelessResetToken)
+	h.scheduleResetToken()
+}
+
+// An additional path can have a destination CID long before it sends
+// anything. Only match its token after first use (RFC 9000, Section 10.3.1).
+func (h *connIDManager) scheduleResetToken() {
+	if h.additionalPath {
+		h.resetTokenPending = true
+		return
+	}
+	h.addStatelessResetToken(*h.activeStatelessResetToken)
+}
+
+func (h *connIDManager) removeActiveResetToken() {
+	if h.activeStatelessResetToken != nil && !h.resetTokenPending {
+		h.removeStatelessResetToken(*h.activeStatelessResetToken)
+	}
+	h.resetTokenPending = false
+	h.activeStatelessResetToken = nil
 }
 
 // replaceActiveConnectionID retires the active connection ID, and makes c the active connection ID.
@@ -198,9 +218,7 @@ func (h *connIDManager) replaceActiveConnectionID(c newConnID) {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: h.activeSequenceNumber,
 	})
-	if h.activeStatelessResetToken != nil {
-		h.removeStatelessResetToken(*h.activeStatelessResetToken)
-	}
+	h.removeActiveResetToken()
 	h.activeSequenceNumber = c.SequenceNumber
 	h.activeConnectionID = c.ConnectionID
 	h.activeStatelessResetToken = &c.StatelessResetToken
@@ -213,9 +231,7 @@ func (h *connIDManager) Close() {
 	defer h.pathMx.Unlock()
 
 	h.closed = true
-	if h.activeStatelessResetToken != nil {
-		h.removeStatelessResetToken(*h.activeStatelessResetToken)
-	}
+	h.removeActiveResetToken()
 	for _, entry := range h.pathProbing {
 		h.removeStatelessResetToken(entry.StatelessResetToken)
 	}
@@ -238,7 +254,7 @@ func (h *connIDManager) SetStatelessResetToken(token protocol.StatelessResetToke
 		panic("expected first connection ID to have sequence number 0")
 	}
 	h.activeStatelessResetToken = &token
-	h.addStatelessResetToken(token)
+	h.scheduleResetToken()
 }
 
 func (h *connIDManager) SentPacket() {
@@ -345,7 +361,7 @@ func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessRese
 	h.pathMx.Lock()
 	defer h.pathMx.Unlock()
 
-	if h.activeStatelessResetToken != nil {
+	if h.activeStatelessResetToken != nil && !h.resetTokenPending {
 		if *h.activeStatelessResetToken == token {
 			return true
 		}

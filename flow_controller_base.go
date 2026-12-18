@@ -22,7 +22,6 @@ type receiveFlowController struct {
 
 	epochStartTime   monotime.Time
 	epochStartOffset protocol.ByteCount
-	rttStats         *utils.RTTStats
 
 	logger utils.Logger
 }
@@ -40,25 +39,25 @@ func (c *receiveFlowController) hasWindowUpdate() bool {
 
 // getWindowUpdate updates the receive window, if necessary
 // it returns the new offset
-func (c *receiveFlowController) getWindowUpdate(now monotime.Time) protocol.ByteCount {
+func (c *receiveFlowController) getWindowUpdate(now monotime.Time, rttStats *utils.RTTStats) protocol.ByteCount {
 	if !c.hasWindowUpdate() {
 		return 0
 	}
 
-	c.maybeAdjustWindowSize(now)
+	c.maybeAdjustWindowSize(now, rttStats)
 	c.receiveWindow = c.bytesRead + c.receiveWindowSize
 	return c.receiveWindow
 }
 
 // maybeAdjustWindowSize increases the receiveWindowSize if we're sending updates too often.
 // For details about auto-tuning, see https://docs.google.com/document/d/1SExkMmGiz8VYzV3s9E35JQlJ73vhzCekKkDi85F1qCE/edit?usp=sharing.
-func (c *receiveFlowController) maybeAdjustWindowSize(now monotime.Time) {
+func (c *receiveFlowController) maybeAdjustWindowSize(now monotime.Time, rttStats *utils.RTTStats) {
 	bytesReadInEpoch := c.bytesRead - c.epochStartOffset
 	// don't do anything if less than half the window has been consumed
 	if bytesReadInEpoch <= c.receiveWindowSize/2 {
 		return
 	}
-	rtt := c.rttStats.SmoothedRTT()
+	rtt := rttStats.SmoothedRTT()
 	if rtt == 0 {
 		return
 	}
