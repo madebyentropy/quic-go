@@ -42,6 +42,7 @@ type connIDGenerator struct {
 	generator   ConnectionIDGenerator
 	highestSeq  uint64
 	connRunners connRunners
+	path        protocol.PathID
 
 	activeSrcConnIDs        map[uint64]protocol.ConnectionID
 	connIDsToRetire         []connIDToRetire      // sorted by t
@@ -126,18 +127,35 @@ func (m *connIDGenerator) queueConnIDForRetiring(connID protocol.ConnectionID, e
 }
 
 func (m *connIDGenerator) issueNewConnID() error {
+	return m.issueConnID(m.highestSeq + 1)
+}
+
+func (m *connIDGenerator) issueConnID(seq uint64) error {
 	connID, err := m.generator.GenerateConnectionID()
 	if err != nil {
 		return err
 	}
-	m.activeSrcConnIDs[m.highestSeq+1] = connID
-	m.connRunners.AddConnectionID(connID)
-	m.queueControlFrame(&wire.NewConnectionIDFrame{
-		SequenceNumber:      m.highestSeq + 1,
+	if m.path != 0 {
+		for runner, h := range m.connRunners {
+			if !runner.Add(connID, h) {
+				return fmt.Errorf("duplicate connection ID for path %d", m.path)
+			}
+		}
+	} else {
+		m.connRunners.AddConnectionID(connID)
+	}
+	m.activeSrcConnIDs[seq] = connID
+	frame := wire.NewConnectionIDFrame{
+		SequenceNumber:      seq,
 		ConnectionID:        connID,
 		StatelessResetToken: m.statelessResetter.GetStatelessResetToken(connID),
-	})
-	m.highestSeq++
+	}
+	if m.path == 0 {
+		m.queueControlFrame(&frame)
+	} else {
+		m.queueControlFrame(&wire.PathNewConnectionIDFrame{PathID: m.path, NewConnectionIDFrame: frame})
+	}
+	m.highestSeq = seq
 	return nil
 }
 

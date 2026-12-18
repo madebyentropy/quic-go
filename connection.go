@@ -156,6 +156,8 @@ type Conn struct {
 
 	// lazily initialzed: most connections never migrate
 	pathManager         *pathManager
+	mp                  *multipath
+	selectedPath        atomic.Pointer[selectedPath]
 	largestRcvdAppData  protocol.PacketNumber
 	pathManagerOutgoing atomic.Pointer[pathManagerOutgoing]
 
@@ -702,7 +704,9 @@ runLoop:
 			}
 		}
 
-		c.connIDGenerator.RemoveRetiredConnIDs(now)
+		if c.mp == nil {
+			c.connIDGenerator.RemoveRetiredConnIDs(now)
+		}
 
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
@@ -833,30 +837,42 @@ type ConnectionStats struct {
 // ConnectionStats returns statistics about the connection.
 // It can be called concurrently with other connection operations.
 func (c *Conn) ConnectionStats() ConnectionStats {
-	return ConnectionStats{
-		MinRTT:        c.rttStats.MinRTT(),
-		LatestRTT:     c.rttStats.LatestRTT(),
-		SmoothedRTT:   c.rttStats.SmoothedRTT(),
-		MeanDeviation: c.rttStats.MeanDeviation(),
-
-		CongestionWindow: c.connStats.CongestionWindow.Load(),
-
-		BytesSent:       c.connStats.BytesSent.Load(),
-		PacketsSent:     c.connStats.PacketsSent.Load(),
-		BytesReceived:   c.connStats.BytesReceived.Load(),
-		PacketsReceived: c.connStats.PacketsReceived.Load(),
-		BytesLost:       uint64(c.connStats.BytesLost.Load()),
-		PacketsLost:     uint64(c.connStats.PacketsLost.Load()),
+	if p := c.selectedPath.Load(); p != nil {
+		s := p.totals
+		s.setMetrics(p.rtt, p.stats)
+		for _, counters := range p.active {
+			s.addCounters(counters)
+		}
+		return s
 	}
+	return readStats(c.rttStats, &c.connStats)
 }
 
-func (c *Conn) ignorePacketsBelow(_ protocol.PathID, pn protocol.PacketNumber) {
-	c.receivedPacketHandler.IgnorePacketsBelow(pn)
+func readStats(rtt *utils.RTTStats, counters *utils.ConnectionStats) ConnectionStats {
+	var s ConnectionStats
+	s.setMetrics(rtt, counters)
+	s.addCounters(counters)
+	return s
+}
+
+func (s *ConnectionStats) setMetrics(rtt *utils.RTTStats, counters *utils.ConnectionStats) {
+	s.MinRTT, s.LatestRTT = rtt.MinRTT(), rtt.LatestRTT()
+	s.SmoothedRTT, s.MeanDeviation = rtt.SmoothedRTT(), rtt.MeanDeviation()
+	s.CongestionWindow = counters.CongestionWindow.Load()
+}
+
+func (s *ConnectionStats) addCounters(counters *utils.ConnectionStats) {
+	s.BytesSent += counters.BytesSent.Load()
+	s.PacketsSent += counters.PacketsSent.Load()
+	s.BytesReceived += counters.BytesReceived.Load()
+	s.PacketsReceived += counters.PacketsReceived.Load()
+	s.BytesLost += uint64(counters.BytesLost.Load())
+	s.PacketsLost += uint64(counters.PacketsLost.Load())
 }
 
 // Time when the connection should time out
 func (c *Conn) nextIdleTimeoutTime() monotime.Time {
-	idleTimeout := max(c.idleTimeout, c.rttStats.PTO(true)*3)
+	idleTimeout := max(c.idleTimeout, c.maxPTO()*3)
 	return c.idleTimeoutStartTime().Add(idleTimeout)
 }
 
@@ -866,7 +882,7 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent {
 		return 0
 	}
-	keepAliveInterval := max(c.keepAliveInterval, c.rttStats.PTO(true)*3/2)
+	keepAliveInterval := max(c.keepAliveInterval, c.maxPTO()*3/2)
 	return c.lastPacketReceivedTime.Add(keepAliveInterval)
 }
 
@@ -2400,7 +2416,11 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	// when sending the CONNECTION_CLOSE frame.
 	// The connection ID manager removes the active stateless reset token from the packet
 	// handler map when it is closed, so we need to make sure that this happens last.
-	defer c.connIDManager.Close()
+	if c.mp == nil {
+		defer c.connIDManager.Close()
+	} else {
+		defer c.mp.close(closeErr.immediate)
+	}
 
 	if c.qlogger != nil {
 		initiator := qlog.InitiatorLocal
@@ -2419,11 +2439,15 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 
 	// If this is a remote close we're done here
 	if isRemoteClose {
-		c.connIDGenerator.ReplaceWithClosed(nil, 3*c.rttStats.PTO(true))
+		if c.mp == nil {
+			c.connIDGenerator.ReplaceWithClosed(nil, 3*c.rttStats.PTO(true))
+		}
 		return
 	}
 	if closeErr.immediate {
-		c.connIDGenerator.RemoveAll()
+		if c.mp == nil {
+			c.connIDGenerator.RemoveAll()
+		}
 		return
 	}
 	// Don't send out any CONNECTION_CLOSE if this is an error that occurred
@@ -2436,7 +2460,9 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	if err != nil {
 		c.logger.Debugf("Error sending CONNECTION_CLOSE: %s", err)
 	}
-	c.connIDGenerator.ReplaceWithClosed(connClosePacket, 3*c.rttStats.PTO(true))
+	if c.mp == nil {
+		c.connIDGenerator.ReplaceWithClosed(connClosePacket, 3*c.rttStats.PTO(true))
+	}
 }
 
 func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monotime.Time) {
@@ -3220,7 +3246,12 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
 
 // RemoteAddr returns the remote address of the QUIC connection.
-func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+func (c *Conn) RemoteAddr() net.Addr {
+	if p := c.selectedPath.Load(); p != nil {
+		return p.remote
+	}
+	return c.conn.RemoteAddr()
+}
 
 // getPathManager lazily initializes the Conn's pathManagerOutgoing.
 // May create multiple pathManagerOutgoing objects if called concurrently.

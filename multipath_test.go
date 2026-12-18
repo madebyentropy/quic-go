@@ -1,0 +1,114 @@
+package quic
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/madebyentropy/quic-go/internal/handshake"
+	"github.com/madebyentropy/quic-go/internal/monotime"
+	"github.com/madebyentropy/quic-go/internal/protocol"
+	"github.com/madebyentropy/quic-go/internal/qerr"
+	"github.com/madebyentropy/quic-go/internal/wire"
+
+	"github.com/stretchr/testify/require"
+)
+
+func testMultipath(t *testing.T) *multipath {
+	t.Helper()
+	tc := newClientTestConnection(t, nil, nil, false)
+	c := tc.conn.Conn
+	tc.sendConn.EXPECT().currentRoute().Return(&sendRoute{remote: c.RemoteAddr()})
+	c.handshakeComplete, c.handshakeConfirmed = true, true
+	c.peerParams.Store(&wire.TransportParameters{ActiveConnectionIDLimit: 2})
+	c.connIDManager.addStatelessResetToken = func(protocol.StatelessResetToken) {}
+	c.connIDManager.removeStatelessResetToken = func(protocol.StatelessResetToken) {}
+	c.mp = newMultipath(c, &handshake.MultipathKeys{}, 2, 0)
+	return c.mp
+}
+
+func TestMultipathReorderedControl(t *testing.T) {
+	m := testMultipath(t)
+	now := monotime.Now()
+	handle := func(f wire.Frame) error { return m.handleControl(f, protocol.ConnectionID{}, now) }
+	for _, seq := range []uint64{3, 1, 2} {
+		require.NoError(t, handle(&wire.PathStatusFrame{PathID: 2, SequenceNumber: seq, Backup: seq == 3}))
+	}
+	p := m.paths[2]
+	require.True(t, p.backup())
+	require.False(t, p.usable())
+	// A CID offer can overtake MAX_PATH_ID, and sequence 1 can overtake 0.
+	cid := func(id protocol.PathID, seq uint64, b byte) error {
+		return handle(&wire.PathNewConnectionIDFrame{PathID: id, NewConnectionIDFrame: wire.NewConnectionIDFrame{
+			SequenceNumber: seq, ConnectionID: protocol.ParseConnectionID([]byte{b}), StatelessResetToken: protocol.StatelessResetToken{b},
+		}})
+	}
+	require.NoError(t, cid(2, 1, 11))
+	require.NoError(t, cid(2, 0, 10))
+	require.NoError(t, cid(2, 1, 11))
+	require.Equal(t, uint64(1), p.dest.activeSequenceNumber)
+	require.Empty(t, p.dest.queue)
+	require.NoError(t, cid(2, 2, 12))
+	var te *qerr.TransportError
+	for _, err := range []error{
+		cid(2, 1, 13), cid(2, 2, 13), cid(1, 1, 11), cid(1, 3, 12),
+		handle(&wire.PathCIDsBlockedFrame{PathID: 1, NextSequenceNumber: 1}),
+		handle(&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 0}),
+	} {
+		require.ErrorAs(t, err, &te)
+		require.Equal(t, qerr.ProtocolViolation, te.ErrorCode)
+	}
+	_, ok := p.dest.GetConnIDForPath(migrationCID)
+	require.True(t, ok)
+	require.Error(t, cid(1, 0, 12), "a probing CID is still in use")
+	require.NoError(t, handle(&wire.PathAbandonFrame{PathID: 2}))
+	require.True(t, p.draining())
+	require.True(t, p.dest.closed)
+	require.NoError(t, handle(&wire.PathStatusFrame{PathID: 2, SequenceNumber: 4}))
+	require.NoError(t, cid(2, 3, 14))
+	require.True(t, p.backup())
+	require.Empty(t, p.dest.queue)
+	deadline := p.drainUntil
+	now = now.Add(time.Second)
+	require.NoError(t, handle(&wire.PathAbandonFrame{PathID: 2}))
+	require.Equal(t, deadline, p.drainUntil)
+	require.NoError(t, m.expire(now))
+	require.Nil(t, m.path(2))
+	require.Equal(t, protocol.PathID(3), m.localMax)
+	require.NoError(t, cid(2, 4, 15))
+	require.Nil(t, m.path(2))
+}
+
+func TestMultipathCreditBounded(t *testing.T) {
+	m := testMultipath(t)
+	next, err := m.nextPath()
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.NotNil(t, m.blocked)
+	for range 100 {
+		require.NoError(t, m.grant())
+	}
+	require.Len(t, m.paths, maxAdditionalPaths+1)
+	require.Equal(t, protocol.PathID(maxAdditionalPaths), m.localMax)
+	m.localMax = math.MaxUint32
+	m.paths = m.paths[:len(m.paths)-1]
+	require.NoError(t, m.grant())
+	require.Equal(t, protocol.PathID(math.MaxUint32), m.localMax)
+}
+
+func TestMultipathIndependentPreferences(t *testing.T) {
+	m := testMultipath(t)
+	p := m.paths[0]
+	require.True(t, m.incoming(p.src.activeSrcConnIDs[0]) == p)
+	require.NoError(t, m.advertise(p, true))
+	first := p.advertised
+	require.True(t, first.Backup)
+	require.NoError(t, m.advertise(p, true))
+	require.Same(t, first, p.advertised)
+	require.False(t, p.backup(), "advertising a preference does not change the peer's preference")
+	require.NoError(t, m.advertise(p, false))
+	require.Greater(t, p.advertised.SequenceNumber, first.SequenceNumber)
+	require.False(t, p.advertised.Backup)
+	require.True(t, first.Backup)
+	require.False(t, m.statelessReset(protocol.StatelessResetToken{77}))
+}
