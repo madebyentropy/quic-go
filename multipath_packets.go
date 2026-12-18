@@ -28,7 +28,13 @@ func (s *pathCryptoSetup) Get1RTTOpener() (handshake.ShortHeaderOpener, error) {
 	return s.keys.Opener(s.id)
 }
 
-func (m *multipath) preparePackets(p *mpPath) {
+func (m *multipath) newUnpacker(id protocol.PathID) *packetUnpacker {
+	c := m.conn
+	cs := &pathCryptoSetup{CryptoSetup: c.unpacker.(*packetUnpacker).cs, keys: m.keys, id: id}
+	return newPacketUnpacker(cs, c.srcConnIDLen)
+}
+
+func (m *multipath) preparePackets(p *mpPath, u *packetUnpacker) {
 	c := m.conn
 	// Streams, flow control and retransmittable information belong to the
 	// connection. Packet numbers, duplicate detection and recovery do not.
@@ -42,10 +48,9 @@ func (m *multipath) preparePackets(p *mpPath) {
 		p.sent.DropPackets(level, now)
 		p.received.DropPackets(level)
 	}
-	cs := &pathCryptoSetup{CryptoSetup: c.unpacker.(*packetUnpacker).cs, keys: m.keys, id: p.id}
-	p.unpacker = newPacketUnpacker(cs, c.srcConnIDLen)
+	p.unpacker = u
 	p.packer = newPacketPacker(p.src.activeSrcConnIDs[0], func() protocol.ConnectionID { return p.dest.Get() },
-		c.cryptoStreamManager, p.sent, c.retransmissionQueue, cs, c.framer, &pathAckSource{m: m, path: p}, c.datagramQueue, c.perspective, c.qlogger)
+		c.cryptoStreamManager, p.sent, c.retransmissionQueue, u.cs, c.framer, &pathAckSource{m: m, path: p}, c.datagramQueue, c.perspective, c.qlogger)
 	p.packer.SetMaxDatagramFrameSize(c.peerParams.Load().MaxDatagramFrameSize)
 	p.mtu = newMTUDiscoverer(p.rtt, size, c.maxMTU(), c.qlogger)
 	m.publish()
@@ -188,6 +193,15 @@ func (m *multipath) tick(now monotime.Time) error {
 		if p.draining() || p.sent == nil {
 			continue
 		}
+		if p.failure != nil && p.failure.confirmed != nil && p.failure.confirmed.usable() {
+			if m.preferred == p {
+				m.selectPath(p.failure.confirmed)
+			}
+			if err := m.abandon(p.id, 0x3e76, now); err != nil {
+				return err
+			}
+			continue
+		}
 		timeout := p.sent.GetLossDetectionTimeout()
 		if timeout.IsZero() || timeout.After(now) {
 			continue
@@ -196,12 +210,22 @@ func (m *multipath) tick(now monotime.Time) error {
 		if err != nil {
 			return err
 		}
-		if !sent.IsZero() && p.cidBlocked {
+		if sent.IsZero() {
+			continue
+		}
+		if p.cidBlocked {
 			// No probe can leave on the retired tuple. Return the whole
 			// flight to the selected path on the first data PTO, rather
 			// than backing off once per packet. Keep the path ID and keys.
 			p.sent.AbandonPath()
+			continue
 		}
+		// A full send queue can keep both probes pending across timer
+		// expirations. Only count a second PTO after another transmission.
+		if !p.lastPTOSend.IsZero() && sent.After(p.lastPTOSend) {
+			m.checkAlternatives(p, now)
+		}
+		p.lastPTOSend = sent
 	}
 	return nil
 }
@@ -384,7 +408,7 @@ func (c *Conn) queueOutgoingPacket(buf *udp.PacketBuffer, gsoSize uint16, ecn pr
 
 func (m *multipath) sendClose(e error) ([]byte, error) {
 	p := m.preferred
-	if p.route.writeErr.Load() != nil {
+	if !p.canProbe(m.conn) || p.route.writeErr.Load() != nil {
 		return nil, nil
 	}
 	var packet *coalescedPacket

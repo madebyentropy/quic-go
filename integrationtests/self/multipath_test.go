@@ -1,6 +1,7 @@
 package self_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"io"
@@ -386,4 +387,303 @@ func TestMultipathTransportClose(t *testing.T) {
 			require.Same(t, survivor, client.CurrentPath())
 		})
 	}
+}
+
+// Forward packets on a distinct UDP tuple. Once cut, the socket
+// remains open so neither endpoint gets an ICMP error or a local hint.
+func forwardingPath(t *testing.T, server *net.UDPAddr, returnOnly bool) (net.Addr, *atomic.Bool, <-chan struct{}) {
+	t.Helper()
+	socket := newUDPConnLocalhost(t)
+	cut := new(atomic.Bool)
+	dropped, done := make(chan struct{}, 1), make(chan struct{})
+	go func() {
+		defer close(done)
+		var client *net.UDPAddr
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := socket.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if cut.Load() && (!returnOnly || from.AddrPort() == server.AddrPort()) {
+				select {
+				case dropped <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			dest := server
+			if from.AddrPort() == server.AddrPort() {
+				dest = client
+			} else {
+				client = from
+			}
+			if dest != nil {
+				if _, err := socket.WriteToUDP(buf[:n], dest); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		socket.Close()
+		<-done
+	})
+	return socket.LocalAddr(), cut, dropped
+}
+
+func TestMultipathStreamSurvivesPathLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		credit     uint32
+		returnOnly bool
+	}{
+		{"zero credit", 0, false},
+		{"spare CIDs", 2, false},
+		{"lost return traffic", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			conf := getQuicConfig(&quic.Config{
+				Versions: []quic.Version{version}, EnableMultipath: true, InitialMaxPaths: tc.credit + 1, MaxIdleTimeout: 6 * time.Second,
+			})
+			socket := newUDPConnLocalhost(t)
+			var serverConn, clientConn net.PacketConn = socket, newUDPConnLocalhost(t)
+			if tc.credit == 0 {
+				// Exercise the portable PacketConn path, with no ECN or GSO.
+				serverConn = struct{ net.PacketConn }{serverConn}
+				clientConn = struct{ net.PacketConn }{clientConn}
+			}
+			listener, err := quic.Listen(serverConn, getTLSConfig(), conf)
+			require.NoError(t, err)
+			defer listener.Close()
+			primary, cut, dropped := forwardingPath(t, socket.LocalAddr().(*net.UDPAddr), tc.returnOnly)
+			client, err := quic.Dial(ctx, clientConn, primary, getTLSClientConfig(), conf)
+			require.NoError(t, err)
+			defer client.CloseWithError(0, "")
+			server, err := listener.Accept(ctx)
+			require.NoError(t, err)
+			defer server.CloseWithError(0, "")
+			require.True(t, client.ConnectionState().Multipath)
+			require.True(t, server.ConnectionState().Multipath)
+			require.Equal(t, version, client.ConnectionState().Version)
+			require.Equal(t, version, server.ConnectionState().Version)
+
+			out, err := client.OpenStreamSync(ctx)
+			require.NoError(t, err)
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, out.SetDeadline(deadline))
+			_, err = out.Write([]byte("before"))
+			require.NoError(t, err)
+			in, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, in.SetDeadline(deadline))
+			prefix := make([]byte, 6)
+			_, err = io.ReadFull(in, prefix)
+			require.NoError(t, err)
+			require.Equal(t, "before", string(prefix))
+			original := client.CurrentPath()
+			backup, err := client.AddPathTo(nil, socket.LocalAddr())
+			require.NoError(t, err)
+			require.NoError(t, backup.Probe(ctx))
+			require.NoError(t, backup.Switch())
+			_, err = out.Write([]byte("across"))
+			require.NoError(t, err)
+			_, err = io.ReadFull(in, prefix)
+			require.NoError(t, err)
+			require.Equal(t, "across", string(prefix))
+			_, err = in.Write([]byte("ok"))
+			require.NoError(t, err)
+			_, err = io.ReadFull(out, prefix[:2])
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(prefix[:2]))
+			require.NoError(t, original.Switch())
+			cut.Store(true)
+			data := make([]byte, 512<<10)
+			rand.Read(data)
+			wrote := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(out, bytes.NewReader(data))
+				if err == nil {
+					err = out.Close()
+				}
+				wrote <- err
+			}()
+			select {
+			case <-dropped:
+			case <-ctx.Done():
+				t.Fatal("the original path never carried another packet")
+			}
+			got, err := io.ReadAll(in)
+			require.NoError(t, err)
+			require.NoError(t, <-wrote)
+			require.True(t, bytes.Equal(data, got), "received %d bytes, expected %d", len(got), len(data))
+			_, err = in.Write([]byte("after EOF"))
+			require.NoError(t, err)
+			require.NoError(t, in.Close())
+			reply, err := io.ReadAll(out)
+			require.NoError(t, err)
+			require.Equal(t, "after EOF", string(reply))
+			require.ErrorIs(t, original.Switch(), quic.ErrPathClosed)
+			require.Same(t, backup, client.CurrentPath())
+			require.Equal(t, backup.ID(), server.CurrentPath().ID())
+			require.ErrorIs(t, backup.Close(), quic.ErrLastPath)
+		})
+	}
+}
+
+// Hold the client's first PATH_RESPONSE so that PATH_ABANDON can overtake
+// it. The new socket carries only validation packets until Probe returns.
+type reorderedValidationConn struct {
+	net.PacketConn
+	probes   int
+	response chan []byte
+}
+
+func (c *reorderedValidationConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if len(b) == 1200 {
+		c.probes++
+		if c.probes == 2 {
+			c.response <- bytes.Clone(b)
+			return len(b), nil
+		}
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func TestMultipathAbandonBeforeValidationResponse(t *testing.T) {
+	socket := newUDPConnLocalhost(t)
+	ctx, client, server := multipathPair(t, newUDPConnLocalhost(t), socket, socket.LocalAddr())
+	original := client.CurrentPath()
+	conn := &reorderedValidationConn{PacketConn: newUDPConnLocalhost(t), response: make(chan []byte, 1)}
+	tr := &quic.Transport{Conn: conn}
+	defer tr.Close()
+	next, err := client.AddPath(tr)
+	require.NoError(t, err)
+	require.NoError(t, next.Probe(ctx))
+	require.NoError(t, original.Close())
+	require.Same(t, next, client.CurrentPath())
+	var response []byte
+	select {
+	case response = <-conn.response:
+	case <-ctx.Done():
+		t.Fatal("missing validation response")
+	}
+	// The client has validated the server. The server must wait for its
+	// own challenge to be answered before sending data in return.
+	require.Eventually(t, func() bool { return len(server.Paths()) == 0 }, time.Second, time.Millisecond)
+	require.NoError(t, context.Cause(server.Context()))
+	require.Nil(t, server.CurrentPath())
+	_, err = conn.PacketConn.WriteTo(response, socket.LocalAddr())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		p := server.CurrentPath()
+		return p != nil && p.ID() == next.ID()
+	}, time.Second, time.Millisecond)
+	out, err := server.OpenUniStreamSync(ctx)
+	require.NoError(t, err)
+	_, err = out.Write([]byte("after validation"))
+	require.NoError(t, err)
+	require.NoError(t, out.Close())
+	in, err := client.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	end, _ := ctx.Deadline()
+	require.NoError(t, in.SetReadDeadline(end))
+	got, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.Equal(t, "after validation", string(got))
+}
+
+func TestMultipathThreePathsAndReplacement(t *testing.T) {
+	socket := newUDPConnLocalhost(t)
+	addr := socket.LocalAddr().(*net.UDPAddr)
+	primary, cutFirst, firstDrop := forwardingPath(t, addr, false)
+	stale, cutSecond, secondDrop := forwardingPath(t, addr, false)
+	working, cutThird, thirdDrop := forwardingPath(t, addr, false)
+	ctx, client, server := multipathPair(t, newUDPConnLocalhost(t), socket, primary)
+	first := client.CurrentPath()
+	add := func(tr *quic.Transport, remote net.Addr) *quic.Path {
+		t.Helper()
+		p, err := client.AddPathTo(tr, remote)
+		require.NoError(t, err)
+		require.NoError(t, p.Probe(ctx))
+		require.Eventually(t, func() bool {
+			for _, peer := range server.Paths() {
+				if peer.ID() == p.ID() {
+					return true
+				}
+			}
+			return false
+		}, time.Second, time.Millisecond)
+		return p
+	}
+	second := add(nil, stale)
+	tr := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+	defer tr.Close()
+	third := add(tr, working)
+	require.Len(t, client.Paths(), 3)
+	require.Len(t, server.Paths(), 3)
+	require.Same(t, first, client.CurrentPath())
+	// Keep the server sending on a known good path until it, too, fails.
+	require.NoError(t, server.Paths()[2].Switch())
+	stream, err := client.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	d, _ := ctx.Deadline()
+	require.NoError(t, stream.SetDeadline(d))
+	_, err = stream.Write([]byte("start"))
+	require.NoError(t, err)
+	peer, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, peer.SetDeadline(d))
+	read := func(from io.Reader, want []byte) {
+		t.Helper()
+		got := make([]byte, len(want))
+		_, err := io.ReadFull(from, got)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(want, got))
+	}
+	read(peer, []byte("start"))
+	transfer := func(from io.Writer, to io.Reader) {
+		t.Helper()
+		data := make([]byte, 128<<10)
+		rand.Read(data)
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.Copy(from, bytes.NewReader(data))
+			done <- err
+		}()
+		read(to, data)
+		require.NoError(t, <-done)
+	}
+	// Past validation of path 1 isn't sufficient: the fresh check on
+	// that path is now lost, but path 2 can still answer.
+	cutSecond.Store(true)
+	cutFirst.Store(true)
+	transfer(stream, peer)
+	require.Len(t, firstDrop, 1)
+	require.Len(t, secondDrop, 1)
+	require.Same(t, third, client.CurrentPath())
+	require.ErrorIs(t, first.Switch(), quic.ErrPathClosed)
+	require.NoError(t, second.Close())
+	replacement := add(nil, addr)
+	require.Greater(t, replacement.ID(), third.ID())
+	require.Eventually(t, func() bool { return len(server.Paths()) == 2 }, time.Second, time.Millisecond)
+	// Fail the selected non-zero path during the reply. The original
+	// stream must still work in both directions on the replacement.
+	cutThird.Store(true)
+	transfer(peer, stream)
+	require.Len(t, thirdDrop, 1)
+	require.Equal(t, replacement.ID(), server.CurrentPath().ID())
+	require.Same(t, replacement, client.CurrentPath())
+	require.NoError(t, stream.Close())
+	end, err := io.ReadAll(peer)
+	require.NoError(t, err)
+	require.Empty(t, end)
+	_, err = peer.Write([]byte("finished"))
+	require.NoError(t, err)
+	require.NoError(t, peer.Close())
+	end, err = io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, "finished", string(end))
 }

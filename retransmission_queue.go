@@ -15,6 +15,7 @@ type framesToRetransmit struct {
 }
 
 type retransmissionQueue struct {
+	mp        *multipath
 	initial   *framesToRetransmit
 	handshake *framesToRetransmit
 	appData   framesToRetransmit
@@ -100,6 +101,9 @@ func (q *retransmissionQueue) GetFrame(encLevel protocol.EncryptionLevel, maxLen
 		if newFrame != nil { // frame was split. Leave the original frame in the queue.
 			return newFrame
 		}
+	}
+	for q.mp != nil && len(r.other) > 0 && q.mp.obsolete(r.other[0]) {
+		r.other = r.other[1:]
 	}
 	if len(r.other) == 0 {
 		return nil

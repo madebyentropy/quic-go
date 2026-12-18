@@ -1270,6 +1270,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, nil
 	}
 	u, received := c.unpacker, &c.receivedPacketHandler
+	var firstPacket *packetUnpacker
 	if c.mp != nil {
 		mp = c.mp.incoming(destConnID)
 		if mp == nil || (mp.draining() && mp.unpacker == nil) {
@@ -1280,10 +1281,13 @@ func (c *Conn) handleShortHeaderPacket(
 		if c.perspective == protocol.PerspectiveClient && (mp.route == nil || !addrsEqual(mp.route.remote, p.remoteAddr) || !c.mp.onTransport(mp, path)) {
 			return false, nil
 		}
-		if mp.unpacker == nil {
-			c.mp.preparePackets(mp)
-		}
 		u, received = mp.unpacker, mp.received
+		if u == nil {
+			// Don't allocate recovery state for an unused path based
+			// only on an unauthenticated destination connection ID.
+			firstPacket = c.mp.newUnpacker(mp.id)
+			u = firstPacket
+		}
 	}
 	pn, pnLen, keyPhase, data, err := u.UnpackShortHeader(p.rcvTime, p.data)
 	if err != nil {
@@ -1303,6 +1307,9 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	if mp == nil || mp.id == 0 {
 		c.largestRcvdAppData = max(c.largestRcvdAppData, pn)
+	} else if firstPacket != nil {
+		c.mp.preparePackets(mp, firstPacket)
+		received = mp.received
 	}
 
 	if c.logger.Debug() {
@@ -2400,10 +2407,16 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 		return err
 	}
 	if path != nil {
-		// An ACK can confirm the key phase even after PTO recovery
-		// removed the acknowledged packet from the outstanding set.
-		if err := c.mp.keys.Acknowledge(path.id, frame.LargestAcked(), rcvTime); err != nil {
+		// A PTO probe can remove a packet from the outstanding set before
+		// its ACK arrives. Advancing the largest ACK still proves progress
+		// on the named path. A duplicate must not cancel another check.
+		largest := frame.LargestAcked()
+		if err := c.mp.keys.Acknowledge(path.id, largest, rcvTime); err != nil {
 			return err
+		}
+		if acked1RTTPacket || largest > path.largestAcked {
+			path.largestAcked = max(path.largestAcked, largest)
+			c.mp.clearFailure(path)
 		}
 	}
 	if !acked1RTTPacket {
