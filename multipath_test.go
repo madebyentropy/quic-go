@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ func testMultipath(t *testing.T) *multipath {
 	c.connIDManager.addStatelessResetToken = func(protocol.StatelessResetToken) {}
 	c.connIDManager.removeStatelessResetToken = func(protocol.StatelessResetToken) {}
 	c.mp = newMultipath(c, &handshake.MultipathKeys{}, 2, 0)
+	close(c.handshakeCompleteChan)
 	return c.mp
 }
 
@@ -98,6 +100,36 @@ func TestMultipathCreditBounded(t *testing.T) {
 	require.Equal(t, protocol.PathID(math.MaxUint32), m.localMax)
 }
 
+func TestMultipathConfiguration(t *testing.T) {
+	require.Nil(t, (&Config{}).initialMaxPathID())
+	require.Error(t, validateConfig(&Config{InitialMaxPaths: 2}))
+	require.Error(t, validateConfig(&Config{EnableMultipath: true, InitialMaxPaths: 10}))
+	for count, want := range map[uint32]protocol.PathID{0: 1, 1: 0, 3: 2, 9: 8} {
+		c := &Config{EnableMultipath: true, InitialMaxPaths: count}
+		require.NoError(t, validateConfig(c))
+		require.Equal(t, want, *populateConfig(c).initialMaxPathID())
+	}
+}
+
+func TestMultipathCancellationWinsBeforeResponse(t *testing.T) {
+	m := testMultipath(t)
+	now := monotime.Now()
+	ctx, cancel := context.WithCancel(t.Context())
+	p := m.paths[1]
+	p.rtt = utils.NewRTTStats()
+	p.probe = &pathValidation{expires: now.Add(time.Second)}
+	p.opened = &pathRequest{ctx: ctx, result: make(chan error, 1)}
+	result := p.opened.result
+	m.receiving = p
+	frames := p.probe.frames(nil, now, time.Millisecond)
+	cancel()
+	require.False(t, m.validate(&wire.PathResponseFrame{Data: frames[0].Frame.(*wire.PathChallengeFrame).Data}, now))
+	require.NoError(t, m.handleRequests(now))
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.True(t, p.draining())
+	require.False(t, p.validated)
+}
+
 func TestMultipathIndependentPreferences(t *testing.T) {
 	m := testMultipath(t)
 	p := m.paths[0]
@@ -126,7 +158,7 @@ func TestMultipathRetainsExpiredCounters(t *testing.T) {
 	p.sent.ReceivedBytes(1200, now)
 	require.Equal(t, uint64(1200), p.stats.BytesReceived.Load())
 	require.Equal(t, uint64(2900), m.conn.ConnectionStats().BytesReceived)
-	require.NoError(t, m.abandon(1, now))
+	require.NoError(t, m.abandon(1, 0, now))
 	require.NoError(t, m.expire(p.drainUntil))
 	require.Nil(t, m.path(1))
 	require.Equal(t, uint64(2900), m.conn.ConnectionStats().BytesReceived)
@@ -171,7 +203,7 @@ func TestMultipathAckTurnsAcrossRetirement(t *testing.T) {
 		// Keep every path busy. Removing 1 must neither skip path 2
 		// nor let the newly granted slot inherit an ACK for path 1.
 		if n == 2 {
-			require.NoError(t, m.abandon(1, now))
+			require.NoError(t, m.abandon(1, 0, now))
 			now = m.path(1).drainUntil
 			require.NoError(t, m.expire(now))
 		}

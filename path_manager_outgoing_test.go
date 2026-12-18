@@ -37,12 +37,12 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		synctest.Wait()
 
 		require.Equal(t, invalidPathID, enabledID)
-		tr, ok := pm.Transport(p.id)
+		handle, ok := pm.Path(p.id)
 		require.True(t, ok)
-		require.Same(t, tr1, tr)
-		connID, f, tr, ok := pm.NextPathToProbe()
+		require.Same(t, tr1, handle.tr)
+		connID, f, handle, ok := pm.NextPathToProbe()
 		require.True(t, ok)
-		require.Same(t, tr1, tr)
+		require.Same(t, p, handle)
 		require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}), connID)
 		require.IsType(t, &wire.PathChallengeFrame{}, f.Frame)
 		pc := f.Frame.(*wire.PathChallengeFrame)
@@ -66,8 +66,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		}
 
 		require.ErrorIs(t, p.Switch(), ErrPathNotValidated)
-		_, _, ok = pm.ShouldSwitchPath()
-		require.False(t, ok)
+		require.Nil(t, pm.takeSwitch())
 
 		// ... neither does receiving a random PATH_RESPONSE...
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: [8]byte{'f', 'o', 'o', 'f', 'o', 'o'}})
@@ -95,8 +94,11 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: pc.Data})
 
 		// probing the path again requires a PATH_RESPONSE for the new PATH_CHALLENGE
+		original := &Path{}
+		require.Equal(t, []*Path{original, p}, pm.validatedPaths(original))
 		go func() { errChan <- p.Probe(context.Background()) }()
 		synctest.Wait()
+		require.Equal(t, []*Path{original}, pm.validatedPaths(original))
 		_, f, _, ok = pm.NextPathToProbe()
 		require.True(t, ok)
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: pc.Data})
@@ -117,15 +119,12 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		}
 
 		// now switch to the other path
-		_, _, ok = pm.ShouldSwitchPath()
-		require.False(t, ok)
+		require.Equal(t, []*Path{original, p}, pm.validatedPaths(original))
+		require.Nil(t, pm.takeSwitch())
 		require.NoError(t, p.Switch())
 		// the active path can't be closed
 		require.EqualError(t, p.Close(), "cannot close active path")
-		id, switchToTransport, ok := pm.ShouldSwitchPath()
-		require.True(t, ok)
-		require.Equal(t, pathID(1), id)
-		require.Same(t, tr1, switchToTransport)
+		require.Same(t, p, pm.takeSwitch())
 	})
 }
 
@@ -299,7 +298,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 
 		require.NoError(t, p2.Close())
 		require.Equal(t, []pathID{p1.id, p2.id}, retiredPaths)
-		_, ok = pm.Transport(p2.id)
+		_, ok = pm.Path(p2.id)
 		require.False(t, ok)
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: f.Frame.(*wire.PathChallengeFrame).Data})
 		_, _, _, ok = pm.NextPathToProbe()

@@ -1,12 +1,21 @@
 package quic
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/madebyentropy/quic-go/internal/protocol"
 	"github.com/madebyentropy/quic-go/quicvarint"
 )
+
+func (c *Config) initialMaxPathID() *protocol.PathID {
+	if !c.EnableMultipath {
+		return nil
+	}
+	return new(protocol.PathID(cmp.Or(c.InitialMaxPaths, 2) - 1))
+}
 
 // Clone clones a Config.
 func (c *Config) Clone() *Config {
@@ -51,6 +60,12 @@ func validateConfig(config *Config) error {
 	}
 	if config.InitialPacketSize > protocol.MaxPacketBufferSize {
 		config.InitialPacketSize = protocol.MaxPacketBufferSize
+	}
+	if config.InitialMaxPaths > maxAdditionalPaths+1 {
+		return fmt.Errorf("InitialMaxPaths exceeds %d", maxAdditionalPaths+1)
+	}
+	if !config.EnableMultipath && config.InitialMaxPaths != 0 {
+		return errors.New("InitialMaxPaths requires EnableMultipath")
 	}
 	// check that all QUIC versions are actually supported
 	for _, v := range config.Versions {
@@ -124,6 +139,8 @@ func populateConfig(config *Config) *Config {
 		RequireStreamCreditRelease:       config.RequireStreamCreditRelease,
 		TokenStore:                       config.TokenStore,
 		EnableDatagrams:                  config.EnableDatagrams,
+		EnableMultipath:                  config.EnableMultipath,
+		InitialMaxPaths:                  config.InitialMaxPaths,
 		InitialPacketSize:                config.InitialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,

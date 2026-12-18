@@ -55,6 +55,7 @@ func TestMultipathDelayedKeyConfirmation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = opener.Open(nil, reply.Seal(nil, []byte("ack"), 0, nil), pto, 0, protocol.KeyPhaseOne, nil)
 	require.NoError(t, err)
+	m.receiving = m.paths[0]
 	m.conn.lastPacketReceivedTime = pto
 	ack := &wire.AckFrame{HasPathID: true, PathID: p.id, AckRanges: []wire.AckRange{{Smallest: pn, Largest: pn}}}
 	require.Equal(t, protocol.KeyPhaseOne, s.KeyPhase())
