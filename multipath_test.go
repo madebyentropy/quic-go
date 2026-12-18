@@ -27,6 +27,7 @@ func testMultipath(t *testing.T) *multipath {
 	c.connIDManager.addStatelessResetToken = func(protocol.StatelessResetToken) {}
 	c.connIDManager.removeStatelessResetToken = func(protocol.StatelessResetToken) {}
 	c.mp = newMultipath(c, &handshake.MultipathKeys{}, 2, 0)
+	close(c.handshakeCompleteChan)
 	return c.mp
 }
 

@@ -92,8 +92,9 @@ func TestConnectionMigration(t *testing.T) {
 		require.NoError(t, err)
 		defer sconn.CloseWithError(0, "")
 
-		sendAndReceiveFile := func(t *testing.T) {
+		sendAndReceiveFile := func(t *testing.T, path *quic.Path) {
 			t.Helper()
+			before := path.Stats()
 			str, err := conn.OpenUniStream()
 			require.NoError(t, err)
 
@@ -125,18 +126,66 @@ func TestConnectionMigration(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("timed out waiting for data")
 			}
+
+			require.Same(t, path, conn.CurrentPath())
+			require.Equal(t, quic.InvalidPathID, path.ID())
+			stats := path.Stats()
+			require.GreaterOrEqual(t, stats.BytesSent, before.BytesSent+uint64(len(PRData)))
+			require.Greater(t, stats.BytesReceived, before.BytesReceived)
+			require.Greater(t, stats.PacketsSent, before.PacketsSent)
+			require.Greater(t, stats.PacketsReceived, before.PacketsReceived)
+			require.GreaterOrEqual(t, stats.MTU, uint16(1200))
+			require.Positive(t, stats.SmoothedRTT)
 		}
 
-		sendAndReceiveFile(t) // stream 2
+		original := conn.CurrentPath()
+		require.NotNil(t, original)
+		// Inspect both endpoints while the sender switches sockets and the
+		// receiver validates new addresses.
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			tick := time.NewTicker(rtt / 2)
+			defer tick.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-tick.C:
+					for _, c := range []*quic.Conn{conn, sconn} {
+						c.ConnectionState()
+						c.LocalAddr()
+						c.RemoteAddr()
+						for _, p := range c.Paths() {
+							p.Stats()
+						}
+					}
+				}
+			}
+		}()
+		sendAndReceiveFile(t, original) // stream 2
 		require.NotZero(t, packetsOnPath(pc1))
 		require.Zero(t, packetsOnPath(pc2))
 
-		// probing the path causes a few packets to be sent on path 2
+		// Ordinary migration requires a transport and keeps the peer address.
+		_, err = conn.AddPath(nil)
+		require.ErrorIs(t, err, quic.ErrMultipathNotNegotiated)
+		_, err = conn.AddPathTo(tr2, pc1.LocalAddr())
+		require.ErrorIs(t, err, quic.ErrMultipathNotNegotiated)
 		path, err := conn.AddPath(tr2)
 		require.NoError(t, err)
+		require.Equal(t, pc2.LocalAddr(), path.LocalAddr())
+		require.Equal(t, conn.RemoteAddr(), path.RemoteAddr())
+		require.Len(t, conn.Paths(), 1)
 		require.ErrorIs(t, path.Switch(), quic.ErrPathNotValidated)
+
 		n, ns := len(clientEvents.Events()), len(serverEvents.Events())
 		require.NoError(t, path.Probe(ctx))
+		require.Same(t, original, conn.CurrentPath())
+		paths := conn.Paths()
+		require.Len(t, paths, 2)
+		require.True(t, slices.Contains(paths, original))
+		require.True(t, slices.Contains(paths, path))
 		require.Less(t, packetsOnPath(pc2), 5)
 
 		// the new path is assigned a new tuple, which is used for probing
@@ -157,16 +206,26 @@ func TestConnectionMigration(t *testing.T) {
 		require.Equal(t, []string{"1"}, slices.Compact(responseTuples))
 
 		// make sure that no more packets are sent on path 2 before switching to the path
+		synctest.Wait()
 		c2 := packetsOnPath(pc2)
-		sendAndReceiveFile(t) // stream 6
+		probed := path.Stats()
+		require.Positive(t, probed.BytesSent)
+		require.Positive(t, probed.BytesReceived)
+		sendAndReceiveFile(t, original) // stream 6
 		require.Equal(t, packetsOnPath(pc2), c2)
+		require.Equal(t, probed.BytesSent, path.Stats().BytesSent)
 
 		time.Sleep(3 * rtt) // wait for ACKs
 
 		// now switch and make sure that no packets are sent on path 1
 		n = len(clientEvents.Events())
+		old := original.Stats()
 		require.NoError(t, path.Switch())
-		sendAndReceiveFile(t) // stream 10
+		sendAndReceiveFile(t, path) // stream 10
+		require.Equal(t, old.BytesSent, original.Stats().BytesSent)
+		require.Equal(t, pc1.LocalAddr(), original.LocalAddr())
+		require.Error(t, original.Switch())
+		require.Error(t, path.Close())
 		// the old path is assigned its own tuple, and the default tuple now refers to the new path
 		require.Equal(t, []string{"1", "0", ""}, assignedTuples(&clientEvents))
 		require.Equal(t, []string{""}, sentTuples(n))
@@ -185,10 +244,14 @@ func TestConnectionMigration(t *testing.T) {
 		time.Sleep(3 * rtt) // wait for ACKs
 		c1BeforeSwitch := packetsOnPath(pc1)
 		c2BeforeSwitch := packetsOnPath(pc2)
-		path2, err := conn.AddPath(tr1)
+		path2, err := conn.AddPathTo(tr1, conn.RemoteAddr())
 		require.NoError(t, err)
 		n, ns = len(clientEvents.Events()), len(serverEvents.Events())
 		require.NoError(t, path2.Probe(ctx))
+		require.Same(t, path, conn.CurrentPath())
+		require.True(t, slices.Contains(conn.Paths(), path2))
+		synctest.Wait()
+		require.Positive(t, path2.Stats().PacketsReceived)
 		// the handshake path was assigned its tuple when switching away from it
 		require.Equal(t, []string{"0"}, probeTuples(&clientEvents, n))
 		require.Len(t, assignedTuples(&clientEvents), 3)
@@ -197,7 +260,7 @@ func TestConnectionMigration(t *testing.T) {
 		time.Sleep(3 * rtt) // wait for ACKs
 		n = len(clientEvents.Events())
 		require.NoError(t, path2.Switch())
-		sendAndReceiveFile(t) // stream 14
+		sendAndReceiveFile(t, path2) // stream 14
 		require.Equal(t, []string{"1", "0", "", "1", ""}, assignedTuples(&clientEvents))
 		require.Equal(t, []string{""}, sentTuples(n))
 		require.Eventually(t, func() bool {
@@ -210,8 +273,14 @@ func TestConnectionMigration(t *testing.T) {
 
 		// switch to the first path again, which doesn't require probing it again
 		require.NoError(t, path.Switch())
-		sendAndReceiveFile(t) // stream 18
+		sendAndReceiveFile(t, path) // stream 18
 		require.Equal(t, tr2.Conn.LocalAddr(), conn.LocalAddr())
+		require.NoError(t, path2.Close())
+		require.ErrorIs(t, path2.Switch(), quic.ErrPathClosed)
+		require.False(t, slices.Contains(conn.Paths(), path2))
+		require.Positive(t, path2.Stats().BytesSent)
+		synctest.Wait()
+		require.Equal(t, conn.ConnectionStats().BytesSent, original.Stats().BytesSent+path.Stats().BytesSent+path2.Stats().BytesSent)
 
 		requireConnIDsNotLinkable(t, clientEvents.Events())
 		requireConnIDsNotLinkable(t, serverEvents.Events())

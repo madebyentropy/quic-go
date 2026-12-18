@@ -30,6 +30,7 @@ const pathTimeout = 5 * time.Second
 
 type path struct {
 	id             pathID
+	handle         *Path
 	addr           net.Addr
 	lastPacketTime monotime.Time
 	pathChallenges [][8]byte // length is implicitly limited by exponential backoff
@@ -133,12 +134,11 @@ func (pm *pathManager) HandlePacket(
 	return connID, frames, shouldSwitch
 }
 
-// GetOrCreatePath returns the ID of the path for the remote address, creating the path if necessary.
-// It returns false if the path limit is reached.
-func (pm *pathManager) GetOrCreatePath(remoteAddr net.Addr, t monotime.Time) (_ pathID, isNew, ok bool) {
+// GetOrCreatePath returns the path for the remote address, or nil at the path limit.
+func (pm *pathManager) GetOrCreatePath(remoteAddr net.Addr, t monotime.Time) (_ *path, isNew bool) {
 	for _, p := range pm.paths {
 		if addrsEqual(p.addr, remoteAddr) {
-			return p.id, false, true
+			return p, false
 		}
 	}
 
@@ -149,7 +149,7 @@ func (pm *pathManager) GetOrCreatePath(remoteAddr net.Addr, t monotime.Time) (_ 
 			if pm.logger.Debug() {
 				pm.logger.Debugf("received packet for previously unseen path %s, but already have %d paths", remoteAddr, len(pm.paths))
 			}
-			return invalidPathID, false, false
+			return nil, false
 		}
 		// evict the oldest path, if the last packet was received more than pathTimeout ago
 		pm.retireConnID(pm.paths[0].id)
@@ -165,7 +165,7 @@ func (pm *pathManager) GetOrCreatePath(remoteAddr net.Addr, t monotime.Time) (_ 
 	}
 	pm.nextPathID++
 	pm.paths = append(pm.paths, p)
-	return p.id, true, true
+	return p, true
 }
 
 func (pm *pathManager) HandlePathResponseFrame(f *wire.PathResponseFrame) {

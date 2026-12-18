@@ -3672,6 +3672,8 @@ func TestConnectionMigrationServer(t *testing.T) {
 func TestConnectionMigrationBeforeHandshakeComplete(t *testing.T) {
 	tc := newClientTestConnection(t, nil, nil, false)
 	tc.conn.restoreTransportParameters(&wire.TransportParameters{}) // remembered for 0-RTT
+	require.Nil(t, tc.conn.CurrentPath())
+	require.Empty(t, tc.conn.Paths())
 	_, err := tc.conn.AddPath(&Transport{})
 	require.ErrorContains(t, err, "cannot add path before handshake completion")
 }
@@ -3708,7 +3710,9 @@ func TestConnectionMigrationMTUDiscovery(t *testing.T) {
 			conn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321})
 			conn.EXPECT().Capabilities().Return(udp.Capabilities{DF: test.df}).AnyTimes()
 			sender.EXPECT().Close()
-			tc.conn.switchToNewPath(&Transport{conn: conn}, now)
+			path := tc.conn.newMigrationPath(tc.conn.RemoteAddr())
+			path.tr = &Transport{conn: conn}
+			tc.conn.switchToNewPath(path, now)
 			defer tc.conn.sendQueue.Close()
 
 			require.Equal(t, protocol.ByteCount(protocol.MinInitialPacketSize), tc.conn.mtuDiscoverer.CurrentSize())

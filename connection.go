@@ -154,7 +154,11 @@ type Conn struct {
 	conn      sendConn
 	sendQueue sender
 
-	// lazily initialzed: most connections never migrate
+	// Ordinary QUIC only needs a path handle on inspection or migration.
+	migrationMu      sync.Mutex
+	currentMigration *Path
+
+	// lazily initialized: most connections never migrate
 	pathManager         *pathManager
 	mpKeys              *handshake.MultipathKeys
 	mp                  *multipath
@@ -721,10 +725,9 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
-				id, tr, ok := pm.ShouldSwitchPath()
-				if ok {
-					c.connIDManager.SwitchToPath(id)
-					c.switchToNewPath(tr, now)
+				if path := pm.takeSwitch(); path != nil {
+					c.connIDManager.SwitchToPath(path.id)
+					c.switchToNewPath(path, now)
 				}
 			}
 		}
@@ -801,7 +804,7 @@ func (c *Conn) ConnectionState() ConnectionState {
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
 	c.connState.RequireStreamCreditRelease = c.config.RequireStreamCreditRelease
-	c.connState.GSO = c.conn.capabilities().GSO
+	c.connState.GSO = c.currentSendConn().capabilities().GSO
 	return c.connState
 }
 
@@ -957,7 +960,8 @@ func (c *Conn) idleTimeoutStartTime() monotime.Time {
 	return startTime
 }
 
-func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
+func (c *Conn) switchToNewPath(path *Path, now monotime.Time) {
+	tr := path.tr
 	// The connection is registered with the Transport, since it was probed before switching to it.
 	if h, ok := c.connIDGenerator.Handler((*packetHandlerMap)(tr)); ok {
 		if prev := c.receivedPackets.SwapActive(h); prev != h && c.qlogger != nil {
@@ -967,11 +971,12 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		}
 	}
 
+	c.freezeMigrationPath()
 	initialPacketSize := c.initialPathPacketSize()
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
-	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger) // TODO: find a better way
+	c.selectMigrationPath(path, newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger))
 	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
 		c.mtuDiscoverer.Start(now)
 	}
@@ -1338,8 +1343,8 @@ func (c *Conn) handleShortHeaderPacket(
 			mp.sent.ReceivedBytes(p.Size(), p.rcvTime)
 		}
 	}
-	checkPath := mp == nil && c.perspective == protocol.PerspectiveServer && !addrsEqual(p.remoteAddr, c.RemoteAddr())
-	if checkPath {
+	var candidate *Path
+	if mp == nil && c.perspective == protocol.PerspectiveServer && !addrsEqual(p.remoteAddr, c.conn.RemoteAddr()) {
 		if c.pathManager == nil {
 			c.pathManager = newPathManager(
 				c.connIDManager.GetConnIDForPath,
@@ -1347,11 +1352,15 @@ func (c *Conn) handleShortHeaderPacket(
 				c.logger,
 			)
 		}
-		if id, isNew, ok := c.pathManager.GetOrCreatePath(p.remoteAddr, p.rcvTime); ok {
-			path = id
-			if isNew && c.qlogger != nil {
-				c.qlogger.RecordEvent(tupleAssignedEvent(strconv.FormatInt(int64(id), 10), c.conn.LocalAddr(), p.remoteAddr))
+		if route, isNew := c.pathManager.GetOrCreatePath(p.remoteAddr, p.rcvTime); route != nil {
+			path = route.id
+			if isNew {
+				route.handle = c.newMigrationPath(p.remoteAddr)
+				if c.qlogger != nil {
+					c.qlogger.RecordEvent(tupleAssignedEvent(strconv.FormatInt(int64(path), 10), c.conn.LocalAddr(), p.remoteAddr))
+				}
 			}
+			candidate = route.handle
 		}
 	}
 
@@ -1390,15 +1399,19 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		return true, nil
 	}
-	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
-		if err := c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime); err != nil {
-			return true, err
+	if path != activePathID && c.perspective == protocol.PerspectiveClient {
+		if h := c.pathManagerOutgoing.Load().pathForTuple(path); h != nil {
+			c.recordMigrationPacket(h, 0, p.Size())
 		}
 	}
+	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
+		return true, c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime)
+	}
 
-	if !checkPath {
+	if candidate == nil {
 		return true, nil
 	}
+	c.recordMigrationPacket(candidate, 0, p.Size())
 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
 	if len(frames) > 0 {
 		probe, buf, err := c.packer.PackPathProbePacket(destConnID, frames, c.version)
@@ -1408,6 +1421,7 @@ func (c *Conn) handleShortHeaderPacket(
 		c.logger.Debugf("sending path probe packet to %s", p.remoteAddr)
 		c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, datagramPayloadChecksum, strconv.FormatInt(int64(path), 10))
 		c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, p.rcvTime)
+		c.recordMigrationPacket(candidate, probe.Length, 0)
 		c.sendQueue.SendProbe(buf, p.remoteAddr, p.info)
 	}
 	// We only switch paths in response to the highest-numbered non-probing packet,
@@ -1424,6 +1438,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, err
 	}
 	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+	c.freezeMigrationPath()
 	initialPacketSize := c.initialPathPacketSize()
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
@@ -1432,6 +1447,7 @@ func (c *Conn) handleShortHeaderPacket(
 		c.mtuDiscoverer.Start(p.rcvTime)
 	}
 	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
+	c.selectMigrationPath(candidate, c.conn)
 	if c.qlogger != nil {
 		// the TupleID "" refers to the active path
 		c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
@@ -2280,7 +2296,7 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	// The Transport is unknown for the path that the connection was dialed on, and for closed paths.
 	// The PATH_RESPONSE is then sent on the active path, which violates RFC 9000, Section 8.2.2.
 	// TODO: drop the PATH_CHALLENGE once closing a path unregisters its pathReceiver.
-	tr, ok := c.getPathManager().Transport(path)
+	h, ok := c.getPathManager().Path(path)
 	if !ok {
 		c.queueControlFrame(resp)
 		return nil
@@ -2299,7 +2315,8 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	}
 	c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(path), 10))
 	c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-	tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+	c.recordMigrationPacket(h, probe.Length, 0)
+	h.tr.WriteTo(buf.Data, c.conn.RemoteAddr())
 	return nil
 }
 
@@ -2796,17 +2813,19 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 func (c *Conn) sendPackets(now monotime.Time) error {
 	if c.perspective == protocol.PerspectiveClient && c.handshakeConfirmed {
 		if pm := c.pathManagerOutgoing.Load(); pm != nil {
-			connID, frame, tr, ok := pm.NextPathToProbe()
+			connID, frame, path, ok := pm.NextPathToProbe()
 			if ok {
 				probe, buf, err := c.packer.PackPathProbePacket(connID, []ackhandler.Frame{frame}, c.version)
 				if err != nil {
 					return err
 				}
-				c.logger.Debugf("sending path probe packet from %s", c.LocalAddr())
-				h, _ := c.connIDGenerator.Handler((*packetHandlerMap)(tr))
+				c.logger.Debugf("sending path probe packet from %s", path.LocalAddr())
+				h, _ := c.connIDGenerator.Handler((*packetHandlerMap)(path.tr))
+				path.migration.receiver = h
 				c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(h.id), 10))
 				c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-				tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+				c.recordMigrationPacket(path, probe.Length, 0)
+				path.tr.WriteTo(buf.Data, c.conn.RemoteAddr())
 				// There's (likely) more data to send. Loop around again.
 				c.scheduleSending()
 				return nil
@@ -3419,14 +3438,16 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 // LocalAddr returns the local address of the QUIC connection.
-func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
+func (c *Conn) LocalAddr() net.Addr {
+	return c.currentSendConn().LocalAddr()
+}
 
 // RemoteAddr returns the remote address of the QUIC connection.
 func (c *Conn) RemoteAddr() net.Addr {
 	if p := c.selectedPath.Load(); p != nil {
 		return p.remote
 	}
-	return c.conn.RemoteAddr()
+	return c.currentSendConn().RemoteAddr()
 }
 
 // getPathManager lazily initializes the Conn's pathManagerOutgoing.
@@ -3489,6 +3510,7 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 		},
 	)
 	p.remote = c.RemoteAddr()
+	p.migration = &migrationPath{conn: c, local: t.Conn.LocalAddr()}
 	return p, nil
 }
 
@@ -3527,9 +3549,9 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 	}
 }
 
+const maxShortHeaderOverhead = 1 /* type byte */ + 20 /* maximum connection ID length */ + 16 /* tag size */
+
 // estimateMaxPayloadSize estimates the maximum payload size for short header packets.
-// It is not very sophisticated: it just subtracts the size of header (assuming the maximum
-// connection ID length), and the size of the encryption tag.
 func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
-	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+	return mtu - maxShortHeaderOverhead
 }

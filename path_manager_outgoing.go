@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -22,11 +23,16 @@ var (
 	ErrPathNotValidated = errors.New("path not yet validated")
 )
 
-var errPathDoesNotExist = errors.New("path does not exist")
+var (
+	errPathDoesNotExist = errors.New("path does not exist")
+	errActivePath       = errors.New("cannot close active path")
+	errReadOnlyPath     = errors.New("only paths created by the client can be probed or selected")
+)
 
 // Path is a network path.
 type Path struct {
 	mp          *multipath
+	migration   *migrationPath
 	remote      net.Addr
 	info        atomic.Pointer[pathInfo]
 	closed      bool // owned by the multipath connection loop
@@ -46,7 +52,10 @@ func (p *Path) Probe(ctx context.Context) error {
 	if p.mp != nil {
 		return p.request(ctx, probePath)
 	}
-	path := p.pathManager.addPath(p, p.enablePath)
+	if p.pathManager == nil {
+		return errReadOnlyPath
+	}
+	path := p.pathManager.addPath(p)
 
 	p.pathManager.enqueueProbe(p)
 	nextProbeDur := p.initialRTT
@@ -76,11 +85,16 @@ func (p *Path) Probe(ctx context.Context) error {
 }
 
 // Switch switches the QUIC connection to this path.
+// With ordinary QUIC, this stops sending on the old path. The client can
+// switch back to a previously probed path without probing it again.
 // With multipath this changes the local preference for new data packets.
 // The peer makes its own selection. Previously queued packets keep their route.
 func (p *Path) Switch() error {
 	if p.mp != nil {
 		return p.request(context.Background(), switchPath)
+	}
+	if p.pathManager == nil {
+		return errReadOnlyPath
 	}
 	if err := p.pathManager.switchToPath(p.id); err != nil {
 		switch {
@@ -109,6 +123,12 @@ func (p *Path) Close() error {
 	if p.mp != nil {
 		return p.request(context.Background(), closePath)
 	}
+	if p.pathManager == nil {
+		if p.migration != nil && p.migration.conn.CurrentPath() == p {
+			return errActivePath
+		}
+		return nil
+	}
 	select {
 	case <-p.abandon:
 		return nil
@@ -124,11 +144,10 @@ func (p *Path) Close() error {
 
 type pathOutgoing struct {
 	pathChallenges [][8]byte // length is implicitly limited by exponential backoff
-	tr             *Transport
+	handle         *Path
 	isValidated    bool
 	probeSent      chan struct{} // receives when a PATH_CHALLENGE is sent
 	validated      chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
-	enablePath     func(pathID)
 }
 
 func (p *pathOutgoing) ProbeSent() <-chan struct{} { return p.probeSent }
@@ -165,7 +184,7 @@ func newPathManagerOutgoing(
 	}
 }
 
-func (pm *pathManagerOutgoing) addPath(p *Path, enablePath func(pathID)) *pathOutgoing {
+func (pm *pathManagerOutgoing) addPath(p *Path) *pathOutgoing {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
@@ -179,10 +198,9 @@ func (pm *pathManagerOutgoing) addPath(p *Path, enablePath func(pathID)) *pathOu
 	}
 
 	path := &pathOutgoing{
-		tr:         p.tr,
-		probeSent:  make(chan struct{}, 1),
-		validated:  make(chan struct{}),
-		enablePath: enablePath,
+		handle:    p,
+		probeSent: make(chan struct{}, 1),
+		validated: make(chan struct{}),
 	}
 	pm.paths[p.id] = path
 	return path
@@ -208,7 +226,7 @@ func (pm *pathManagerOutgoing) removePathImpl(id pathID) error {
 	defer pm.mx.Unlock()
 
 	if id == pm.activePath {
-		return errors.New("cannot close active path")
+		return errActivePath
 	}
 	if _, ok := pm.paths[id]; !ok {
 		return nil
@@ -250,7 +268,7 @@ func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, e
 	}
 }
 
-func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ackhandler.Frame, _ *Transport, hasPath bool) {
+func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ackhandler.Frame, _ *Path, hasPath bool) {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
@@ -280,7 +298,7 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 	p.pathChallenges = append(p.pathChallenges, b)
 
 	pm.pathsToProbe = pm.pathsToProbe[1:]
-	p.enablePath(id)
+	p.handle.enablePath(id)
 	select {
 	case p.probeSent <- struct{}{}:
 	default:
@@ -289,12 +307,10 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		Frame:   &wire.PathChallengeFrame{Data: b},
 		Handler: (*pathManagerOutgoingAckHandler)(pm),
 	}
-	return connID, frame, p.tr, true
+	return connID, frame, p.handle, true
 }
 
-// Transport returns the Transport of the path.
-// It returns false if the path is not being probed or used, e.g. because it was closed.
-func (pm *pathManagerOutgoing) Transport(id pathID) (*Transport, bool) {
+func (pm *pathManagerOutgoing) Path(id pathID) (*Path, bool) {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
@@ -302,7 +318,25 @@ func (pm *pathManagerOutgoing) Transport(id pathID) (*Transport, bool) {
 	if !ok {
 		return nil, false
 	}
-	return p.tr, true
+	return p.handle, true
+}
+
+// A reused transport keeps its original receiver ID, even if the client
+// added a new path to switch back to the handshake socket.
+func (pm *pathManagerOutgoing) pathForTuple(id pathID) *Path {
+	if pm == nil {
+		return nil
+	}
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+	var latest *Path
+	for _, p := range pm.paths {
+		r := p.handle.migration.receiver
+		if r != nil && r.id == id && (latest == nil || p.handle.id > latest.id) {
+			latest = p.handle
+		}
+	}
+	return latest
 }
 
 func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame) {
@@ -323,16 +357,29 @@ func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame
 	}
 }
 
-func (pm *pathManagerOutgoing) ShouldSwitchPath() (pathID, *Transport, bool) {
+func (pm *pathManagerOutgoing) takeSwitch() *Path {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
 	if pm.pathToSwitchTo == nil {
-		return invalidPathID, nil, false
+		return nil
 	}
 	p := pm.pathToSwitchTo
 	pm.pathToSwitchTo = nil
-	return pm.activePath, p.tr, true
+	return p.handle
+}
+
+func (pm *pathManagerOutgoing) validatedPaths(current *Path) []*Path {
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+	paths := []*Path{current}
+	for _, p := range pm.paths {
+		if p.isValidated && p.handle != current {
+			paths = append(paths, p.handle)
+		}
+	}
+	slices.SortFunc(paths, func(a, b *Path) int { return cmp.Compare(a.id, b.id) })
+	return paths
 }
 
 type pathManagerOutgoingAckHandler pathManagerOutgoing

@@ -32,10 +32,10 @@ func TestPathManagerIntentionalMigration(t *testing.T) {
 	)
 	now := monotime.Now()
 	// the connection creates the path before handling the packet's frames
-	id, isNew, ok := pm.GetOrCreatePath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, now)
-	require.True(t, ok)
+	p, isNew := pm.GetOrCreatePath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, now)
+	require.NotNil(t, p)
 	require.True(t, isNew)
-	require.Equal(t, pathID(0), id)
+	require.Equal(t, pathID(0), p.id)
 	connID, frames, shouldSwitch := pm.HandlePacket(
 		&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000},
 		now,
@@ -53,10 +53,9 @@ func TestPathManagerIntentionalMigration(t *testing.T) {
 	require.False(t, shouldSwitch)
 
 	// receiving another packet for the same path doesn't trigger another PATH_CHALLENGE
-	id, isNew, ok = pm.GetOrCreatePath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, now)
-	require.True(t, ok)
+	same, isNew := pm.GetOrCreatePath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, now)
+	require.Same(t, p, same)
 	require.False(t, isNew)
-	require.Equal(t, pathID(0), id)
 	connID, frames, shouldSwitch = pm.HandlePacket(
 		&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000},
 		now,
@@ -69,10 +68,10 @@ func TestPathManagerIntentionalMigration(t *testing.T) {
 
 	// receiving a packet for a different path triggers another PATH_CHALLENGE
 	addr2 := &net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 1000}
-	id, isNew, ok = pm.GetOrCreatePath(addr2, now)
-	require.True(t, ok)
+	p, isNew = pm.GetOrCreatePath(addr2, now)
+	require.NotNil(t, p)
 	require.True(t, isNew)
-	require.Equal(t, pathID(1), id)
+	require.Equal(t, pathID(1), p.id)
 	connID, frames, shouldSwitch = pm.HandlePacket(addr2, now, nil, false)
 	require.Equal(t, connIDs[1], connID)
 	require.Len(t, frames, 1)
@@ -332,8 +331,8 @@ func TestPathManagerLimits(t *testing.T) {
 	}
 	// the maximum number of paths is already being probed
 	now = firstPathTime.Add(pathTimeout - time.Second)
-	_, _, ok := pm.GetOrCreatePath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 2000}, now)
-	require.False(t, ok)
+	p, _ := pm.GetOrCreatePath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 2000}, now)
+	require.Nil(t, p)
 	connID, frames, _ := pm.HandlePacket(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 2000}, now, nil, true)
 	require.Zero(t, connID)
 	require.Empty(t, frames)

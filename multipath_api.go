@@ -77,6 +77,9 @@ func (p *Path) ID() PathID {
 
 // LocalAddr returns the path's local network address.
 func (p *Path) LocalAddr() net.Addr {
+	if p.migration != nil {
+		return p.migration.local
+	}
 	if i := p.info.Load(); i != nil {
 		return i.local
 	}
@@ -94,9 +97,15 @@ func (p *Path) RemoteAddr() net.Addr {
 	return p.remote
 }
 
-// Stats reports the latest multipath measurements, including after retirement.
-// It returns zero values if this path has no multipath identity.
+// Stats reports the latest path measurements, including after retirement.
+// Ordinary migration paths share recovery state. RTT and congestion
+// estimates are available once the path has carried application traffic.
 func (p *Path) Stats() PathStats {
+	if m := p.migration; m != nil {
+		m.conn.migrationMu.Lock()
+		defer m.conn.migrationMu.Unlock()
+		return m.stats()
+	}
 	i := p.info.Load()
 	if i == nil {
 		return PathStats{}
@@ -129,27 +138,50 @@ func (p *Path) AdvertiseStatus(status PathStatus) error {
 	return errors.New("invalid path status")
 }
 
-// Paths returns a snapshot of validated multipath paths, ordered by ID.
-// Each handle continues to reflect changes to that path.
+// Paths returns a snapshot of usable, validated paths. Multipath paths are
+// ordered by ID. With ordinary QUIC, the client also sees migration paths
+// it can switch to without probing again.
 func (c *Conn) Paths() []*Path {
-	if s := c.selectedPath.Load(); s != nil && c.ctx.Err() == nil {
+	if !c.pathsReady() {
+		return nil
+	}
+	if s := c.selectedPath.Load(); s != nil {
 		return slices.Clone(s.paths)
 	}
-	return nil
+	p := c.migrationPath()
+	if pm := c.pathManagerOutgoing.Load(); pm != nil {
+		return pm.validatedPaths(p)
+	}
+	return []*Path{p}
 }
 
-// CurrentPath returns the path selected for outgoing data, or nil if
-// multipath wasn't negotiated or the connection has closed.
+// CurrentPath returns the path selected for outgoing data. It returns nil
+// before handshake completion, when no usable path remains, or after close.
+// Without multipath, only paths created by AddPath or AddPathTo can be
+// probed or selected. The original path and server paths are read-only.
 func (c *Conn) CurrentPath() *Path {
-	if s := c.selectedPath.Load(); s != nil && c.ctx.Err() == nil {
+	if !c.pathsReady() {
+		return nil
+	}
+	if s := c.selectedPath.Load(); s != nil {
 		return s.current
 	}
-	return nil
+	return c.migrationPath()
 }
 
-// AddPathTo creates a client path to another address of the same peer.
-// A nil transport uses the original socket. No packets are sent on the
-// new path until Probe is called.
+func (c *Conn) pathsReady() bool {
+	select {
+	case <-c.handshakeCompleteChan:
+		return c.ctx.Err() == nil
+	default:
+		return false
+	}
+}
+
+// AddPathTo creates a client path to the same peer. Without multipath,
+// it requires a transport and the current peer address, like AddPath.
+// With multipath a nil transport uses the original socket. No packets
+// are sent on the new path until Probe is called.
 func (c *Conn) AddPathTo(t *Transport, remote net.Addr) (*Path, error) {
 	select {
 	case <-c.handshakeCompleteChan:
@@ -157,6 +189,9 @@ func (c *Conn) AddPathTo(t *Transport, remote net.Addr) (*Path, error) {
 		return nil, errors.New("cannot add path before handshake completion")
 	}
 	if c.mp == nil {
+		if t != nil && samePeerAddress(remote, c.RemoteAddr()) {
+			return c.AddPath(t)
+		}
 		return nil, ErrMultipathNotNegotiated
 	}
 	if err := context.Cause(c.ctx); err != nil {
@@ -182,4 +217,13 @@ func (c *Conn) AddPathTo(t *Transport, remote net.Addr) (*Path, error) {
 		return nil, errors.New("peer disabled new paths to its handshake address")
 	}
 	return &Path{mp: c.mp, tr: t, remote: remote}, nil
+}
+
+func samePeerAddress(a, b net.Addr) bool {
+	u, udp := a.(*net.UDPAddr)
+	v, peerUDP := b.(*net.UDPAddr)
+	if udp || peerUDP {
+		return u != nil && v != nil && u.Zone == v.Zone && addrsEqual(u, v)
+	}
+	return a != nil && b != nil && a.Network() == b.Network() && addrsEqual(a, b)
 }

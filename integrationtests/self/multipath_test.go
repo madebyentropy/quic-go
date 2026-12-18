@@ -32,6 +32,77 @@ func multipathPair(t *testing.T, local, remote *net.UDPConn, dest net.Addr) (con
 	return ctx, client, server
 }
 
+func TestMultipathOneSidedOffer(t *testing.T) {
+	config := func(enable bool) *quic.Config {
+		return getQuicConfig(&quic.Config{EnableMultipath: enable, Versions: []quic.Version{version}})
+	}
+	for _, tc := range []struct {
+		name           string
+		client, server bool
+	}{
+		{"disabled", false, false},
+		{"client only", true, false},
+		{"server only", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			l, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), config(tc.server))
+			require.NoError(t, err)
+			defer l.Close()
+			// A server can only offer multipath with non-empty connection IDs.
+			tr := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+			defer tr.Close()
+			c, err := tr.Dial(ctx, l.Addr(), getTLSClientConfig(), config(tc.client))
+			require.NoError(t, err)
+			defer c.CloseWithError(0, "")
+			s, err := l.Accept(ctx)
+			require.NoError(t, err)
+			defer s.CloseWithError(0, "")
+
+			for _, conn := range []*quic.Conn{c, s} {
+				require.False(t, conn.ConnectionState().Multipath)
+				require.Equal(t, version, conn.ConnectionState().Version)
+				_, err := conn.AddPathTo(nil, conn.RemoteAddr())
+				require.ErrorIs(t, err, quic.ErrMultipathNotNegotiated)
+				p := conn.CurrentPath()
+				require.NotNil(t, p)
+				require.Equal(t, quic.InvalidPathID, p.ID())
+				require.Equal(t, conn.LocalAddr(), p.LocalAddr())
+				require.Equal(t, conn.RemoteAddr(), p.RemoteAddr())
+				require.Equal(t, quic.PathStatusUnknown, p.PeerStatus())
+				require.ErrorIs(t, p.AdvertiseStatus(quic.PathBackup), quic.ErrMultipathNotNegotiated)
+				require.Error(t, p.Probe(ctx))
+				require.Error(t, p.Switch())
+				require.Error(t, p.Close())
+
+				paths := conn.Paths()
+				require.Len(t, paths, 1)
+				require.Same(t, p, paths[0])
+				paths[0] = nil
+				require.Same(t, p, conn.Paths()[0])
+				require.Same(t, p, conn.CurrentPath())
+			}
+
+			out, err := c.OpenUniStreamSync(ctx)
+			require.NoError(t, err)
+			_, err = out.Write([]byte("ordinary QUIC"))
+			require.NoError(t, err)
+			require.NoError(t, out.Close())
+			in, err := s.AcceptUniStream(ctx)
+			require.NoError(t, err)
+			d, _ := ctx.Deadline()
+			require.NoError(t, in.SetReadDeadline(d))
+			b, err := io.ReadAll(in)
+			require.NoError(t, err)
+			require.Equal(t, "ordinary QUIC", string(b))
+			require.NoError(t, c.CloseWithError(0, ""))
+			require.Nil(t, c.CurrentPath())
+			require.Empty(t, c.Paths())
+		})
+	}
+}
+
 func TestMultipathSwitchWhileStreaming(t *testing.T) {
 	socket := newUDPConnLocalhost(t)
 	ctx, client, server := multipathPair(t, newUDPConnLocalhost(t), socket, socket.LocalAddr())
