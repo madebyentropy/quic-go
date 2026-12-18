@@ -3,6 +3,8 @@ package quic
 import (
 	"context"
 	"math"
+	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -216,4 +218,20 @@ func TestMultipathAckTurnsAcrossRetirement(t *testing.T) {
 		require.NotNil(t, ack)
 		require.Equal(t, want, ack.PathID)
 	}
+}
+
+func TestMultipathPeerAddressPolicy(t *testing.T) {
+	m := testMultipath(t)
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer socket.Close()
+	m.original = &Transport{Conn: socket}
+	pref := &wire.PreferredAddress{IPv4: netip.MustParseAddrPort("192.0.2.2:443"), IPv6: netip.MustParseAddrPort("[2001:db8::1]:443")}
+	m.conn.peerParams.Store(&wire.TransportParameters{PreferredAddress: pref, DisableActiveMigration: true})
+	for _, addr := range []netip.AddrPort{pref.IPv4, pref.IPv6} {
+		_, err := m.conn.AddPathTo(nil, net.UDPAddrFromAddrPort(addr))
+		require.ErrorContains(t, err, "path 0 migration")
+	}
+	_, err = m.conn.AddPath(nil)
+	require.ErrorContains(t, err, "handshake address")
 }

@@ -1075,8 +1075,10 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 	// Process packets from the receivedPackets queue.
 	// Limit the number of packets to process to maxPacketsToProcess,
 	// so we eventually get a chance to send out an ACK when receiving a lot of packets.
-	for range maxPacketsToProcess {
-		p, path, ok := c.receivedPackets.Pop()
+	for i := range maxPacketsToProcess {
+		// With multipath both queues can stay busy indefinitely. Give
+		// the original transport a turn even while probing another one.
+		p, path, ok := c.receivedPackets.Pop(c.mp != nil && i%2 == 1)
 		if !ok {
 			return wasProcessed, nil
 		}
@@ -1275,7 +1277,7 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		// Only a client can initiate a new path or change its remote
 		// address. A server can observe a NAT rebind on any path ID.
-		if c.perspective == protocol.PerspectiveClient && (mp.route == nil || !addrsEqual(mp.route.remote, p.remoteAddr)) {
+		if c.perspective == protocol.PerspectiveClient && (mp.route == nil || !addrsEqual(mp.route.remote, p.remoteAddr) || !c.mp.onTransport(mp, path)) {
 			return false, nil
 		}
 		if mp.unpacker == nil {
@@ -1333,6 +1335,7 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		if mp.route == nil {
 			mp.startValidation(p.remoteAddr, p.info, p.rcvTime)
+			mp.route.wake = c.scheduleSending
 		} else if !addrsEqual(mp.route.remote, p.remoteAddr) {
 			return false, nil
 		}
@@ -3439,6 +3442,9 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 
 // LocalAddr returns the local address of the QUIC connection.
 func (c *Conn) LocalAddr() net.Addr {
+	if p := c.selectedPath.Load(); p != nil {
+		return p.local
+	}
 	return c.currentSendConn().LocalAddr()
 }
 

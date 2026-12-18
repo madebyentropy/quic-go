@@ -21,6 +21,7 @@ const maxAdditionalPaths = 8
 
 type multipath struct {
 	conn              *Conn
+	original          *Transport
 	keys              *handshake.MultipathKeys
 	localMax, peerMax protocol.PathID
 	issued            protocol.PathID
@@ -37,6 +38,8 @@ type multipath struct {
 }
 
 type mpPath struct {
+	transport        *Transport
+	writer           sendConn
 	handle           *Path
 	opened           *pathRequest
 	probe            *pathValidation
@@ -65,6 +68,8 @@ type mpPath struct {
 // Only publish immutable references to concurrent callers of RemoteAddr
 // and ConnectionStats. All path transitions belong to the connection loop.
 type selectedPath struct {
+	writer  sendConn
+	local   net.Addr
 	current *Path
 	paths   []*Path
 	remote  net.Addr
@@ -100,16 +105,24 @@ func newMultipath(c *Conn, keys *handshake.MultipathKeys, local, peer protocol.P
 		c.queueControlFrame(&wire.PathRetireConnectionIDFrame{SequenceNumber: f.(*wire.RetireConnectionIDFrame).SequenceNumber})
 	}
 	initial := &mpPath{
-		src: c.connIDGenerator, dest: c.connIDManager,
+		writer: c.conn,
+		src:    c.connIDGenerator, dest: c.connIDManager,
 		sent: c.sentPacketHandler, received: &c.receivedPacketHandler, rtt: c.rttStats,
 		unpacker: c.unpacker, packer: c.packer, mtu: c.mtuDiscoverer,
 		route: c.conn.currentRoute(), validated: true, stats: &c.connStats,
 	}
+	for runner := range initial.src.connRunners {
+		if h, ok := runner.(*packetHandlerMap); ok {
+			initial.transport = (*Transport)(h)
+		}
+	}
 	m := &multipath{
+		original: initial.transport,
 		requests: make(chan *pathRequest, 1),
 		conn:     c, keys: keys, localMax: local, peerMax: peer,
 		paths: []*mpPath{initial}, preferred: initial,
 	}
+	initial.route.writer, initial.route.wake = c.conn, c.scheduleSending
 	initial.handle = &Path{mp: m}
 	initial.updateInfo()
 	m.publish()
@@ -138,6 +151,7 @@ func (m *multipath) provision() error {
 		}
 		p.pendingRetire = nil
 		p.rtt = utils.NewRTTStats()
+		p.transport, p.writer = m.original, c.conn
 		p.rtt.SetMaxAckDelay(c.peerParams.Load().MaxAckDelay)
 		if err := m.keys.AddPath(id, p.rtt); err != nil {
 			return err
@@ -148,6 +162,11 @@ func (m *multipath) provision() error {
 			statelessResetter: c.connIDGenerator.statelessResetter,
 			queueControlFrame: c.queueControlFrame,
 			activeSrcConnIDs:  make(map[uint64]protocol.ConnectionID),
+		}
+		// Only clients initiate paths. Wait until Probe chooses a socket
+		// before registering the client's additional connection IDs.
+		if c.perspective == protocol.PerspectiveClient {
+			p.src.connRunners = make(connRunners)
 		}
 		// Sequence zero is not implicit on additional paths. Offer one
 		// spare so the first rotation doesn't wait for a round trip.
@@ -391,6 +410,13 @@ func (m *multipath) selectPath(p *mpPath) {
 func (m *multipath) publish() {
 	p := m.preferred
 	s := &selectedPath{current: p.handle, remote: p.route.remote, rtt: p.rtt, stats: p.stats, totals: m.retired}
+	if !p.usable() {
+		s.current = nil
+	}
+	if p.writer != nil {
+		s.writer = p.writer
+		s.local = localAddrForRoute(p.writer.LocalAddr(), p.route.info)
+	}
 	for _, path := range m.paths {
 		if path.usable() && path.handle != nil {
 			s.paths = append(s.paths, path.handle)

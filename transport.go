@@ -462,9 +462,9 @@ func (t *Transport) runSendQueue() {
 }
 
 // Close stops listening for UDP datagrams on [Transport.Conn].
-// It abruptly terminates all existing connections, without sending a CONNECTION_CLOSE
-// to the peers. It is the application's responsibility to cleanly terminate existing
-// connections prior to calling Close.
+// Multipath connections with a validated alternative on another Transport
+// can continue on that path. Other connections terminate abruptly, without
+// sending a CONNECTION_CLOSE to the peer.
 //
 // If a server was started, it will be closed as well.
 // It is not possible to start any new server or dial new connections after that.
@@ -522,7 +522,13 @@ func (t *Transport) close(e error) {
 	// Close existing connections
 	var wg sync.WaitGroup
 	for _, handler := range t.handlers {
-		wg.Go(func() { handler.destroy(e) })
+		wg.Go(func() {
+			if h, ok := handler.(interface{ transportClosed(*Transport, error) }); ok {
+				h.transportClosed(t, e)
+			} else {
+				handler.destroy(e)
+			}
+		})
 	}
 	t.mutex.Unlock() // closing connections requires releasing transport mutex
 	wg.Wait()

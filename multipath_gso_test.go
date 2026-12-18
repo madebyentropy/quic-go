@@ -22,10 +22,10 @@ func TestMultipathPreferredPathGSOBatch(t *testing.T) {
 	m := testMultipath(t)
 	p := m.paths[1]
 	writer := NewMockSendConn(ctrl)
-	writer.EXPECT().capabilities().Return(udp.Capabilities{GSO: true}).AnyTimes()
+	writer.EXPECT().capabilities().Return(udp.Capabilities{GSO: true, ECN: true}).AnyTimes()
 	writer.EXPECT().LocalAddr().Return(&net.UDPAddr{Port: 4444}).AnyTimes()
-	m.conn.conn = writer
-	p.route = &sendRoute{remote: m.paths[0].route.remote}
+	p.writer = writer
+	p.route = &sendRoute{writer: writer, remote: m.paths[0].route.remote}
 	p.src, p.dest = &connIDGenerator{}, &connIDManager{}
 	p.rtt = utils.NewRTTStats()
 	m.preparePackets(p)
@@ -57,7 +57,7 @@ func TestMultipathPreferredPathGSOBatch(t *testing.T) {
 	sender.EXPECT().WouldBlock().Return(false).AnyTimes()
 	var got []byte
 	var gsoSizes []uint16
-	sender.EXPECT().SendOnPath(gomock.Any(), gomock.Any(), gomock.Any(), protocol.ECNUnsupported).Do(
+	sender.EXPECT().SendOnPath(gomock.Any(), gomock.Any(), gomock.Any(), protocol.ECT0).Do(
 		func(b *udp.PacketBuffer, route *sendRoute, gsoSize uint16, _ protocol.ECN) {
 			defer b.Release()
 			require.Same(t, p.route, route)

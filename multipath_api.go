@@ -53,7 +53,7 @@ func (p *mpPath) updateInfo() {
 	if p.handle == nil {
 		return
 	}
-	i := &pathInfo{path: p, local: p.handle.mp.conn.conn.LocalAddr(), remote: p.route.remote}
+	i := &pathInfo{path: p, local: localAddrForRoute(p.writer.LocalAddr(), p.route.info), remote: p.route.remote}
 	if p.mtu != nil {
 		i.mtu = uint16(p.mtu.CurrentSize())
 	}
@@ -181,7 +181,8 @@ func (c *Conn) pathsReady() bool {
 // AddPathTo creates a client path to the same peer. Without multipath,
 // it requires a transport and the current peer address, like AddPath.
 // With multipath a nil transport uses the original socket. No packets
-// are sent on the new path until Probe is called.
+// are sent on the new path until Probe is called. A different transport
+// must use the same connection ID length. The caller owns its socket.
 func (c *Conn) AddPathTo(t *Transport, remote net.Addr) (*Path, error) {
 	select {
 	case <-c.handshakeCompleteChan:
@@ -200,21 +201,37 @@ func (c *Conn) AddPathTo(t *Transport, remote net.Addr) (*Path, error) {
 	if c.perspective != protocol.PerspectiveClient || remote == nil {
 		return nil, errors.New("opening a path requires a client and a peer address")
 	}
-	if t != nil {
-		if _, ok := c.connIDGenerator.connRunners[(*packetHandlerMap)(t)]; !ok {
-			return nil, errors.New("expected the original transport")
-		}
+	if t == nil {
+		t = c.mp.original
+	}
+	if t == nil || t.Conn == nil {
+		return nil, errors.New("missing path socket")
 	}
 	if addr, ok := remote.(*net.UDPAddr); ok {
 		if addr == nil || addr.Port <= 0 || addr.Port > 65535 || addr.IP.To16() == nil {
 			return nil, errors.New("invalid UDP path address")
 		}
 		remote = &net.UDPAddr{IP: slices.Clone(addr.IP), Port: addr.Port, Zone: addr.Zone}
+		if pref := c.peerParams.Load().PreferredAddress; pref != nil &&
+			(t == c.mp.original || addrsEqual(c.conn.LocalAddr(), t.Conn.LocalAddr())) {
+			// Section 2.2: on the same local address this would be a
+			// migration of path 0, not a new path. Decline that migration.
+			a := addr.AddrPort()
+			if a == pref.IPv6 || (a.Addr().Unmap() == pref.IPv4.Addr() && a.Port() == pref.IPv4.Port()) {
+				return nil, errors.New("server preferred address requires path 0 migration")
+			}
+		}
 	} else if _, ok := c.conn.RemoteAddr().(*net.UDPAddr); ok {
 		return nil, errors.New("expected a UDP path address")
 	}
 	if c.peerParams.Load().DisableActiveMigration && addrsEqual(remote, c.conn.RemoteAddr()) {
 		return nil, errors.New("peer disabled new paths to its handshake address")
+	}
+	if err := t.init(false); err != nil {
+		return nil, err
+	}
+	if t.connIDLen != c.srcConnIDLen {
+		return nil, errors.New("path transports must use the same connection ID length")
 	}
 	return &Path{mp: c.mp, tr: t, remote: remote}, nil
 }

@@ -27,6 +27,9 @@ func (c *Conn) newMigrationPath(remote net.Addr) *Path {
 }
 
 func (c *Conn) currentSendConn() sendConn {
+	if p := c.selectedPath.Load(); p != nil && p.writer != nil {
+		return p.writer
+	}
 	c.migrationMu.Lock()
 	defer c.migrationMu.Unlock()
 	return c.conn
