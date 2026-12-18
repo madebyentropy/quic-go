@@ -328,7 +328,7 @@ var newConnection = func(
 		&s.connStats,
 		clientAddressValidated,
 		s.conn.capabilities().ECN,
-		s.receivedPacketHandler.IgnorePacketsBelow,
+		s.ignorePacketsBelow,
 		s.perspective,
 		s.qlogger,
 		s.logger,
@@ -465,7 +465,7 @@ var newClientConnection = func(
 		&s.connStats,
 		false, // has no effect
 		s.conn.capabilities().ECN,
-		s.receivedPacketHandler.IgnorePacketsBelow,
+		s.ignorePacketsBelow,
 		s.perspective,
 		s.qlogger,
 		s.logger,
@@ -848,6 +848,10 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		BytesLost:       uint64(c.connStats.BytesLost.Load()),
 		PacketsLost:     uint64(c.connStats.PacketsLost.Load()),
 	}
+}
+
+func (c *Conn) ignorePacketsBelow(_ protocol.PathID, pn protocol.PacketNumber) {
+	c.receivedPacketHandler.IgnorePacketsBelow(pn)
 }
 
 // Time when the connection should time out
@@ -2726,6 +2730,8 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 }
 
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
+	c.connStats.BytesInFlight.BeginBatch()
+	defer c.connStats.BytesInFlight.EndBatch()
 	buf := udp.GetLargePacketBuffer()
 	maxSize := c.maxPacketSize()
 
@@ -2881,7 +2887,7 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 		c.sentPacketHandler.SentPacket(
 			now,
 			p.PacketNumber,
-			protocol.InvalidPacketNumber,
+			nil,
 			p.StreamFrames,
 			p.Frames,
 			protocol.Encryption1RTT,
@@ -2896,14 +2902,10 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 		c.firstAckElicitingPacketAfterIdleSentTime = now
 	}
 
-	largestAcked := protocol.InvalidPacketNumber
-	if p.Ack != nil {
-		largestAcked = p.Ack.LargestAcked()
-	}
 	c.sentPacketHandler.SentPacket(
 		now,
 		p.PacketNumber,
-		largestAcked,
+		p.Ack,
 		p.StreamFrames,
 		p.Frames,
 		protocol.Encryption1RTT,
@@ -2921,14 +2923,10 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 		if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
 			c.firstAckElicitingPacketAfterIdleSentTime = now
 		}
-		largestAcked := protocol.InvalidPacketNumber
-		if p.ack != nil {
-			largestAcked = p.ack.LargestAcked()
-		}
 		c.sentPacketHandler.SentPacket(
 			now,
 			p.header.PacketNumber,
-			largestAcked,
+			p.ack,
 			p.streamFrames,
 			p.frames,
 			p.EncryptionLevel(),
@@ -2948,14 +2946,10 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 		if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
 			c.firstAckElicitingPacketAfterIdleSentTime = now
 		}
-		largestAcked := protocol.InvalidPacketNumber
-		if p.Ack != nil {
-			largestAcked = p.Ack.LargestAcked()
-		}
 		c.sentPacketHandler.SentPacket(
 			now,
 			p.PacketNumber,
-			largestAcked,
+			p.Ack,
 			p.StreamFrames,
 			p.Frames,
 			protocol.Encryption1RTT,

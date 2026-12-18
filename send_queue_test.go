@@ -22,6 +22,22 @@ func getPacketWithContents(b []byte) *udp.PacketBuffer {
 	return buf
 }
 
+func TestSendQueueSkipsRetiredRoutes(t *testing.T) {
+	c := NewMockSendConn(gomock.NewController(t))
+	q := newSendQueue(c)
+	primary := &sendRoute{remote: &net.UDPAddr{Port: 900}}
+	old := &sendRoute{remote: &net.UDPAddr{Port: 1000}}
+	next := &sendRoute{remote: &net.UDPAddr{Port: 2000}}
+	q.SendOnPath(getPacketWithContents([]byte("primary")), primary, 1200, protocol.ECT0)
+	q.SendOnPath(getPacketWithContents([]byte("old")), old, 0, protocol.ECNNon)
+	q.SendOnPath(getPacketWithContents([]byte("new")), next, 0, protocol.ECNNon)
+	primary.retired.Store(true)
+	old.retired.Store(true)
+	c.EXPECT().WriteOnRoute([]byte("new"), next, uint16(0), protocol.ECNNon)
+	go q.Run()
+	q.Close()
+}
+
 func TestSendQueueSendOnePacket(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)

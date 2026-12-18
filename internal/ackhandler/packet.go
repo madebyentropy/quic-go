@@ -19,6 +19,7 @@ type packet struct {
 	Frames          []Frame
 	LargestAcked    protocol.PacketNumber // InvalidPacketNumber if the packet doesn't contain an ACK
 	Length          protocol.ByteCount
+	ackPath         protocol.PathID
 	EncryptionLevel protocol.EncryptionLevel
 
 	IsPathMTUProbePacket bool // We don't report the loss of Path MTU probe packets to the congestion controller.
@@ -41,7 +42,8 @@ func getPacket() *packet {
 	p := packetPool.Get().(*packet)
 	p.StreamFrames = nil
 	p.Frames = nil
-	p.LargestAcked = 0
+	p.LargestAcked = protocol.InvalidPacketNumber
+	p.ackPath = 0
 	p.Length = 0
 	p.EncryptionLevel = protocol.EncryptionLevel(0)
 	p.SendTime = 0

@@ -106,7 +106,7 @@ type sentPacketHandler struct {
 
 	handshakeConfirmed bool
 
-	ignorePacketsBelow func(protocol.PacketNumber)
+	ignorePacketsBelow func(protocol.PathID, protocol.PacketNumber)
 
 	ackedPackets []packetWithPacketNumber // to avoid allocations in detectAndRemoveAckedPackets
 
@@ -147,7 +147,7 @@ func NewSentPacketHandler(
 	connStats *utils.ConnectionStats,
 	clientAddressValidated bool,
 	enableECN bool,
-	ignorePacketsBelow func(protocol.PacketNumber),
+	ignorePacketsBelow func(protocol.PathID, protocol.PacketNumber),
 	pers protocol.Perspective,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
@@ -209,6 +209,7 @@ func (h *sentPacketHandler) removeFromBytesInFlight(p *packet) {
 			panic("negative bytes_in_flight")
 		}
 		h.bytesInFlight -= p.Length
+		h.connStats.BytesInFlight.Store(uint64(h.bytesInFlight))
 		if p.Outstanding() {
 			h.getPacketNumberSpace(p.EncryptionLevel.PacketNumberSpace()).numOutstanding--
 		}
@@ -287,7 +288,8 @@ func (h *sentPacketHandler) ReceivedPacket(l protocol.EncryptionLevel, t monotim
 
 func (h *sentPacketHandler) SentPacket(
 	t monotime.Time,
-	pn, largestAcked protocol.PacketNumber,
+	pn protocol.PacketNumber,
+	ack *wire.AckFrame,
 	streamFrames []StreamFrame,
 	frames []Frame,
 	encLevel protocol.EncryptionLevel,
@@ -319,7 +321,9 @@ func (h *sentPacketHandler) SentPacket(
 	p.EncryptionLevel = encLevel
 	p.Length = size
 	p.Frames = frames
-	p.LargestAcked = largestAcked
+	if ack != nil {
+		p.LargestAcked, p.ackPath = ack.LargestAcked(), ack.PathID
+	}
 	p.StreamFrames = streamFrames
 	p.IsPathMTUProbePacket = isPathMTUProbePacket
 	p.isPathProbePacket = isPathProbePacket
@@ -333,6 +337,7 @@ func (h *sentPacketHandler) SentPacket(
 	if isAckEliciting {
 		pnSpace.lastAckElicitingPacketTime = t
 		h.bytesInFlight += size
+		h.connStats.BytesInFlight.Store(uint64(h.bytesInFlight))
 		p.includedInBytesInFlight = true
 		if h.numProbesToSend > 0 {
 			h.numProbesToSend--
@@ -420,7 +425,9 @@ func (h *sentPacketHandler) getPacketNumberSpace(space protocol.PacketNumberSpac
 }
 
 func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool /* contained 1-RTT packet */, error) {
+	h.connStats.BytesInFlight.BeginBatch()
 	acked1RTTPacket, err := h.receivedAck(ack, encLevel, rcvTime)
+	h.connStats.BytesInFlight.EndBatch()
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	return acked1RTTPacket, err
 }
@@ -683,7 +690,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 
 	for _, p := range h.ackedPackets {
 		if p.LargestAcked != protocol.InvalidPacketNumber && encLevel == protocol.Encryption1RTT && h.ignorePacketsBelow != nil {
-			h.ignorePacketsBelow(p.LargestAcked + 1)
+			h.ignorePacketsBelow(p.ackPath, p.LargestAcked+1)
 		}
 
 		for _, f := range p.Frames {
@@ -1000,6 +1007,24 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	}
 }
 
+// OnPathLossDetectionTimeout returns the send time of the last ack-eliciting
+// packet on an application data PTO. Other timers return the zero time.
+func (h *sentPacketHandler) OnPathLossDetectionTimeout(now monotime.Time) (monotime.Time, error) {
+	if h.alarm.TimerType == qlog.TimerTypePathProbe {
+		h.detectLostPathProbes(now)
+		h.setLossDetectionTimer(now)
+		return 0, nil
+	}
+	before := h.ptoCount
+	if err := h.OnLossDetectionTimeout(now); err != nil {
+		return 0, err
+	}
+	if h.ptoCount > before && h.ptoMode == SendPTOAppData {
+		return h.appDataPackets.lastAckElicitingPacketTime, nil
+	}
+	return 0, nil
+}
+
 func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	defer h.setLossDetectionTimer(now)
 
@@ -1207,6 +1232,7 @@ func (h *sentPacketHandler) queueFramesForRetransmission(p *packet) {
 
 func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 	h.bytesInFlight = 0
+	h.connStats.BytesInFlight.Store(0)
 	var firstPacketSendTime monotime.Time
 	// Only Initial and 0-RTT packets can have been sent before a Retry.
 	for _, p := range h.hist.Packets() {
@@ -1257,21 +1283,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.timeThresholdEighths = defaultTimeThresholdEighths
 	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
 	h.lostPackets.Reset()
-	for pn, p := range h.hist.Packets() {
-		if p.EncryptionLevel.PacketNumberSpace() != protocol.PacketNumberSpaceAppData {
-			continue
-		}
-		h.hist.DeclareLost(pn)
-		if !p.isPathProbePacket {
-			h.removeFromBytesInFlight(p)
-			if p.IsAckEliciting() {
-				h.queueFramesForRetransmission(p)
-			}
-		}
-	}
-	for pn := range h.hist.PathProbes() {
-		h.hist.RemovePathProbe(pn)
-	}
+	h.drainPath(false)
 	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	if h.ecnTracker != nil {
@@ -1279,4 +1291,40 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	}
 	h.qlogRecoveryParametersSet(true)
 	h.setLossDetectionTimer(now)
+}
+
+// AbandonPath returns outstanding information to the connection once. No
+// future ACK, PTO or loss timer can make progress on this packet number space.
+func (h *sentPacketHandler) AbandonPath() {
+	// Migration keeps the packet number space and its pending PTO.
+	// Only abandoning a path cancels its recovery timers.
+	h.numProbesToSend, h.ptoCount, h.ptoMode = 0, 0, SendNone
+	h.appDataPackets.lossTime = 0
+	h.largestAckedTime = 0
+	h.drainPath(true)
+	h.alarm = alarmTimer{}
+}
+
+func (h *sentPacketHandler) drainPath(abandoned bool) {
+	for pn, p := range h.hist.Packets() {
+		if p.EncryptionLevel.PacketNumberSpace() != protocol.PacketNumberSpaceAppData {
+			continue
+		}
+		h.hist.DeclareLost(pn)
+		if p.isPathProbePacket {
+			continue
+		}
+		if abandoned && p.Outstanding() {
+			h.connStats.PacketsLost.Add(1)
+			h.connStats.BytesLost.Add(int64(p.Length))
+		}
+		h.removeFromBytesInFlight(p)
+		if p.IsAckEliciting() {
+			h.queueFramesForRetransmission(p)
+		}
+	}
+	for h.hist.HasOutstandingPathProbes() {
+		pn, _ := h.hist.FirstOutstandingPathProbe()
+		h.hist.RemovePathProbe(pn)
+	}
 }

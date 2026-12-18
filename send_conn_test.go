@@ -126,7 +126,14 @@ func TestSendConnRemoteAddrChange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "foobaz", string(b[:n]))
 
+	route := c.currentRoute()
 	c.ChangeRemoteAddr(ln2.LocalAddr(), udp.PacketInfo{})
+	// An in-flight write already passed the send queue's retirement check.
+	// Even if the connection changed address, the captured route is fixed.
+	require.NoError(t, c.WriteOnRoute([]byte("old"), route, 0, protocol.ECNUnsupported))
+	n, err = ln1.Read(b)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(b[:n]))
 	require.NoError(t, c.Write([]byte("lorem ipsum"), 0, protocol.ECNUnsupported))
 	ln2.SetReadDeadline(time.Now().Add(time.Second))
 	b = make([]byte, 1024)

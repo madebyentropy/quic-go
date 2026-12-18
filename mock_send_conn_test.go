@@ -230,6 +230,44 @@ func (c *MockSendConnWriteCall) DoAndReturn(f func([]byte, uint16, protocol.ECN)
 	return c
 }
 
+// WriteOnRoute mocks base method.
+func (m *MockSendConn) WriteOnRoute(b []byte, route *sendRoute, gsoSize uint16, ecn protocol.ECN) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WriteOnRoute", b, route, gsoSize, ecn)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WriteOnRoute indicates an expected call of WriteOnRoute.
+func (mr *MockSendConnMockRecorder) WriteOnRoute(b, route, gsoSize, ecn any) *MockSendConnWriteOnRouteCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WriteOnRoute", reflect.TypeOf((*MockSendConn)(nil).WriteOnRoute), b, route, gsoSize, ecn)
+	return &MockSendConnWriteOnRouteCall{Call: call}
+}
+
+// MockSendConnWriteOnRouteCall wrap *gomock.Call
+type MockSendConnWriteOnRouteCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSendConnWriteOnRouteCall) Return(arg0 error) *MockSendConnWriteOnRouteCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSendConnWriteOnRouteCall) Do(f func([]byte, *sendRoute, uint16, protocol.ECN) error) *MockSendConnWriteOnRouteCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSendConnWriteOnRouteCall) DoAndReturn(f func([]byte, *sendRoute, uint16, protocol.ECN) error) *MockSendConnWriteOnRouteCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // WriteTo mocks base method.
 func (m *MockSendConn) WriteTo(arg0 []byte, arg1 net.Addr, arg2 udp.PacketInfo) error {
 	m.ctrl.T.Helper()
@@ -302,6 +340,44 @@ func (c *MockSendConncapabilitiesCall) Do(f func() udp.Capabilities) *MockSendCo
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockSendConncapabilitiesCall) DoAndReturn(f func() udp.Capabilities) *MockSendConncapabilitiesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// currentRoute mocks base method.
+func (m *MockSendConn) currentRoute() *sendRoute {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "currentRoute")
+	ret0, _ := ret[0].(*sendRoute)
+	return ret0
+}
+
+// currentRoute indicates an expected call of currentRoute.
+func (mr *MockSendConnMockRecorder) currentRoute() *MockSendConncurrentRouteCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "currentRoute", reflect.TypeOf((*MockSendConn)(nil).currentRoute))
+	return &MockSendConncurrentRouteCall{Call: call}
+}
+
+// MockSendConncurrentRouteCall wrap *gomock.Call
+type MockSendConncurrentRouteCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSendConncurrentRouteCall) Return(arg0 *sendRoute) *MockSendConncurrentRouteCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSendConncurrentRouteCall) Do(f func() *sendRoute) *MockSendConncurrentRouteCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSendConncurrentRouteCall) DoAndReturn(f func() *sendRoute) *MockSendConncurrentRouteCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
