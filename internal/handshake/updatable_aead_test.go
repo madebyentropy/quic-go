@@ -557,6 +557,43 @@ func TestKeyUpdateAfterOpeningMaxPackets(t *testing.T) {
 	)
 }
 
+func TestKeyUpdateIntervalAfterPeerUpdate(t *testing.T) {
+	setKeyUpdateIntervals(t, 1, 2)
+
+	t.Run("QUIC", func(t *testing.T) {
+		client, server, _ := setupEndpoints(t, utils.NewRTTStats())
+		server.SetHandshakeConfirmed()
+		client.rollKeys()
+		receive := func(pn protocol.PacketNumber) {
+			t.Helper()
+			b := client.Seal(nil, []byte(msg), pn, []byte(ad))
+			_, err := server.Open(nil, b, monotime.Now(), pn, protocol.KeyPhaseOne, []byte(ad))
+			require.NoError(t, err)
+		}
+
+		receive(1) // The packet that triggers the update starts the interval but doesn't count toward it.
+		require.Equal(t, protocol.KeyPhaseOne, server.KeyPhase())
+		server.Seal(nil, []byte(msg), 1, []byte(ad))
+		receive(2)
+		require.NoError(t, server.SetLargestAcked(1))
+		require.Equal(t, protocol.KeyPhaseOne, server.KeyPhase())
+		receive(3)
+		require.Equal(t, protocol.KeyPhaseZero, server.KeyPhase())
+	})
+
+	t.Run("multipath", func(t *testing.T) {
+		client, server := testPathKeys(t, protocol.Version1, randomCipherSuite())
+		now := monotime.Now().Add(-3 * server.MaxPTO()) // Allow the ACK holdoff to elapse before checking KeyPhase.
+		client.a.rollKeys()
+		openPath(t, server, 0, 1, protocol.KeyPhaseOne, now, sealPath(t, client, 0, 1))
+		require.Equal(t, protocol.KeyPhaseOne, server.a.KeyPhase())
+		sealPath(t, server, 0, 1)
+		openPath(t, server, 3, 1, protocol.KeyPhaseOne, now, sealPath(t, client, 3, 1))
+		require.NoError(t, server.Acknowledge(0, 1, now))
+		require.Equal(t, protocol.KeyPhaseZero, server.a.KeyPhase())
+	})
+}
+
 func TestKeyUpdateKeyPhaseSkipping(t *testing.T) {
 	const firstKeyUpdateInterval = 5
 	const keyUpdateInterval = 20
