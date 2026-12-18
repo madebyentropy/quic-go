@@ -62,6 +62,20 @@ func (h *ReceivedPacketHandler) IgnorePacketsBelow(pn protocol.PacketNumber) {
 	h.appDataPackets.IgnoreBelow(pn)
 }
 
+// IgnorePathPacketsBelow handles acknowledgment of a PATH_ACK. The packet
+// carrying the acknowledgment can arrive on another path, leaving this
+// path with a queued ACK but no ranges to send.
+func (h *ReceivedPacketHandler) IgnorePathPacketsBelow(pn protocol.PacketNumber) {
+	a := &h.appDataPackets
+	a.IgnoreBelow(pn)
+	if a.hasNewAck && len(a.packetHistory.ranges) == 0 {
+		a.hasNewAck = false
+		a.ackQueued = false
+		a.ackAlarm = 0
+		a.ackElicitingPacketsReceivedSinceLastAck = 0
+	}
+}
+
 func (h *ReceivedPacketHandler) DropPackets(encLevel protocol.EncryptionLevel) {
 	//nolint:exhaustive // 1-RTT packet number space is never dropped.
 	switch encLevel {
@@ -79,6 +93,15 @@ func (h *ReceivedPacketHandler) DropPackets(encLevel protocol.EncryptionLevel) {
 
 func (h *ReceivedPacketHandler) GetAlarmTimeout() monotime.Time {
 	return h.appDataPackets.GetAlarmTimeout()
+}
+
+// AckPending includes delayed ACKs that can already ride on a data packet.
+func (h *ReceivedPacketHandler) AckPending() bool { return h.appDataPackets.hasNewAck }
+
+// AckDue reports whether a standalone 1-RTT acknowledgment is due.
+func (h *ReceivedPacketHandler) AckDue(now monotime.Time) bool {
+	t := h.GetAlarmTimeout()
+	return h.appDataPackets.ackQueued || (!t.IsZero() && !t.After(now))
 }
 
 func (h *ReceivedPacketHandler) GetAckFrame(encLevel protocol.EncryptionLevel, now monotime.Time, onlyIfQueued bool) *wire.AckFrame {

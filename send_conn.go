@@ -12,6 +12,8 @@ import (
 // A sendConn allows sending using a simple Write() on a non-connected packet conn.
 type sendConn interface {
 	Write(b []byte, gsoSize uint16, ecn protocol.ECN) error
+	WriteOnRoute(b []byte, route *sendRoute, gsoSize uint16, ecn protocol.ECN) error
+	currentRoute() *sendRoute
 	WriteTo([]byte, net.Addr, udp.PacketInfo) error
 	Close() error
 	LocalAddr() net.Addr
@@ -21,9 +23,20 @@ type sendConn interface {
 	capabilities() udp.Capabilities
 }
 
-type remoteAddrInfo struct {
-	addr net.Addr
-	oob  []byte
+// A queued packet keeps the address and source interface it was built for,
+// even if migration completes while the writer is handing it to the socket.
+type sendRoute struct {
+	remote  net.Addr
+	info    udp.PacketInfo
+	oob     []byte
+	retired atomic.Bool
+}
+
+func newSendRoute(remote net.Addr, info udp.PacketInfo) *sendRoute {
+	oob := info.OOB()
+	// The single writer appends UDP_SEGMENT and ECN control messages.
+	oob = append(oob, make([]byte, 64)...)[:len(oob)]
+	return &sendRoute{remote: remote, info: info, oob: oob}
 }
 
 type sconn struct {
@@ -31,12 +44,12 @@ type sconn struct {
 
 	localAddr net.Addr
 
-	remoteAddrInfo atomic.Pointer[remoteAddrInfo]
+	route atomic.Pointer[sendRoute]
 
 	logger utils.Logger
 
 	// If GSO enabled, and we receive a GSO error for this remote address, GSO is disabled.
-	gotGSOError bool
+	gotGSOError atomic.Bool
 	// Used to catch the error sometimes returned by the first sendmsg call on Linux,
 	// see https://github.com/golang/go/issues/63322.
 	wroteFirstPacket bool
@@ -54,35 +67,31 @@ func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.
 		}
 	}
 
-	oob := info.OOB()
-	// increase oob slice capacity, so we can add the UDP_SEGMENT and ECN control messages without allocating
-	l := len(oob)
-	oob = append(oob, make([]byte, 64)...)[:l]
 	sc := &sconn{
 		Conn:      c,
 		localAddr: localAddr,
 		logger:    logger,
 	}
-	sc.remoteAddrInfo.Store(&remoteAddrInfo{
-		addr: remote,
-		oob:  oob,
-	})
+	sc.route.Store(newSendRoute(remote, info))
 	return sc
 }
 
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
-	ai := c.remoteAddrInfo.Load()
-	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
-	if err != nil && udp.IsGSOError(err) {
+	return c.WriteOnRoute(p, c.currentRoute(), gsoSize, ecn)
+}
+
+func (c *sconn) WriteOnRoute(p []byte, route *sendRoute, gsoSize uint16, ecn protocol.ECN) error {
+	err := c.writePacket(p, route.remote, route.oob, gsoSize, ecn)
+	if err != nil && gsoSize != 0 && udp.IsGSOError(err) {
 		// disable GSO for future calls
-		c.gotGSOError = true
+		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
-			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
+			c.logger.Debugf("GSO failed when sending to %s", route.remote)
 		}
 		// send out the packets one by one
 		for len(p) > 0 {
 			l := min(len(p), int(gsoSize))
-			if err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn); err != nil {
+			if err := c.writePacket(p[:l], route.remote, route.oob, 0, ecn); err != nil {
 				return err
 			}
 			p = p[l:]
@@ -109,17 +118,15 @@ func (c *sconn) WriteTo(b []byte, addr net.Addr, info udp.PacketInfo) error {
 func (c *sconn) capabilities() udp.Capabilities {
 	capabilities := c.Capabilities()
 	if capabilities.GSO {
-		capabilities.GSO = !c.gotGSOError
+		capabilities.GSO = !c.gotGSOError.Load()
 	}
 	return capabilities
 }
 
 func (c *sconn) ChangeRemoteAddr(addr net.Addr, info udp.PacketInfo) {
-	c.remoteAddrInfo.Store(&remoteAddrInfo{
-		addr: addr,
-		oob:  info.OOB(),
-	})
+	c.route.Store(newSendRoute(addr, info))
 }
 
-func (c *sconn) RemoteAddr() net.Addr { return c.remoteAddrInfo.Load().addr }
-func (c *sconn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *sconn) currentRoute() *sendRoute { return c.route.Load() }
+func (c *sconn) RemoteAddr() net.Addr     { return c.currentRoute().remote }
+func (c *sconn) LocalAddr() net.Addr      { return c.localAddr }

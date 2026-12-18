@@ -9,6 +9,7 @@ import (
 
 type sender interface {
 	Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN)
+	SendOnPath(*udp.PacketBuffer, *sendRoute, uint16, protocol.ECN)
 	SendProbe(*udp.PacketBuffer, net.Addr, udp.PacketInfo)
 	Run() error
 	WouldBlock() bool
@@ -20,6 +21,7 @@ type queueEntry struct {
 	buf     *udp.PacketBuffer
 	gsoSize uint16
 	ecn     protocol.ECN
+	route   *sendRoute
 }
 
 type sendQueue struct {
@@ -48,8 +50,16 @@ func newSendQueue(conn sendConn) sender {
 // Callers need to make sure that there's actually space in the send queue by calling WouldBlock.
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) {
+	h.enqueue(queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn})
+}
+
+func (h *sendQueue) SendOnPath(p *udp.PacketBuffer, route *sendRoute, gsoSize uint16, ecn protocol.ECN) {
+	h.enqueue(queueEntry{buf: p, route: route, gsoSize: gsoSize, ecn: ecn})
+}
+
+func (h *sendQueue) enqueue(e queueEntry) {
 	select {
-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
+	case h.queue <- e:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
 			select {
@@ -58,6 +68,7 @@ func (h *sendQueue) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) 
 			}
 		}
 	case <-h.runStopped:
+		e.buf.Release()
 	default:
 		panic("sendQueue.Send would have blocked")
 	}
@@ -88,7 +99,15 @@ func (h *sendQueue) Run() error {
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
-			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
+			var err error
+			switch {
+			case e.route == nil:
+				err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
+			case !e.route.retired.Load():
+				err = h.conn.WriteOnRoute(e.buf.Data, e.route, e.gsoSize, e.ecn)
+			}
+			e.buf.Release()
+			if err != nil {
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
@@ -97,7 +116,6 @@ func (h *sendQueue) Run() error {
 					return err
 				}
 			}
-			e.buf.Release()
 			select {
 			case h.available <- struct{}{}:
 			default:

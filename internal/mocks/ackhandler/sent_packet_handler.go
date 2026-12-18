@@ -43,6 +43,42 @@ func (m *MockSentPacketHandler) EXPECT() *MockSentPacketHandlerMockRecorder {
 	return m.recorder
 }
 
+// AbandonPath mocks base method.
+func (m *MockSentPacketHandler) AbandonPath() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "AbandonPath")
+}
+
+// AbandonPath indicates an expected call of AbandonPath.
+func (mr *MockSentPacketHandlerMockRecorder) AbandonPath() *MockSentPacketHandlerAbandonPathCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AbandonPath", reflect.TypeOf((*MockSentPacketHandler)(nil).AbandonPath))
+	return &MockSentPacketHandlerAbandonPathCall{Call: call}
+}
+
+// MockSentPacketHandlerAbandonPathCall wrap *gomock.Call
+type MockSentPacketHandlerAbandonPathCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSentPacketHandlerAbandonPathCall) Return() *MockSentPacketHandlerAbandonPathCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSentPacketHandlerAbandonPathCall) Do(f func()) *MockSentPacketHandlerAbandonPathCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSentPacketHandlerAbandonPathCall) DoAndReturn(f func()) *MockSentPacketHandlerAbandonPathCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // DropPackets mocks base method.
 func (m *MockSentPacketHandler) DropPackets(arg0 protocol.EncryptionLevel, rcvTime monotime.Time) {
 	m.ctrl.T.Helper()
@@ -225,6 +261,45 @@ func (c *MockSentPacketHandlerOnLossDetectionTimeoutCall) Do(f func(monotime.Tim
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockSentPacketHandlerOnLossDetectionTimeoutCall) DoAndReturn(f func(monotime.Time) error) *MockSentPacketHandlerOnLossDetectionTimeoutCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// OnPathLossDetectionTimeout mocks base method.
+func (m *MockSentPacketHandler) OnPathLossDetectionTimeout(now monotime.Time) (monotime.Time, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "OnPathLossDetectionTimeout", now)
+	ret0, _ := ret[0].(monotime.Time)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// OnPathLossDetectionTimeout indicates an expected call of OnPathLossDetectionTimeout.
+func (mr *MockSentPacketHandlerMockRecorder) OnPathLossDetectionTimeout(now any) *MockSentPacketHandlerOnPathLossDetectionTimeoutCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnPathLossDetectionTimeout", reflect.TypeOf((*MockSentPacketHandler)(nil).OnPathLossDetectionTimeout), now)
+	return &MockSentPacketHandlerOnPathLossDetectionTimeoutCall{Call: call}
+}
+
+// MockSentPacketHandlerOnPathLossDetectionTimeoutCall wrap *gomock.Call
+type MockSentPacketHandlerOnPathLossDetectionTimeoutCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSentPacketHandlerOnPathLossDetectionTimeoutCall) Return(arg0 monotime.Time, arg1 error) *MockSentPacketHandlerOnPathLossDetectionTimeoutCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSentPacketHandlerOnPathLossDetectionTimeoutCall) Do(f func(monotime.Time) (monotime.Time, error)) *MockSentPacketHandlerOnPathLossDetectionTimeoutCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSentPacketHandlerOnPathLossDetectionTimeoutCall) DoAndReturn(f func(monotime.Time) (monotime.Time, error)) *MockSentPacketHandlerOnPathLossDetectionTimeoutCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -530,15 +605,15 @@ func (c *MockSentPacketHandlerSendModeCall) DoAndReturn(f func(monotime.Time) ac
 }
 
 // SentPacket mocks base method.
-func (m *MockSentPacketHandler) SentPacket(t monotime.Time, pn, largestAcked protocol.PacketNumber, streamFrames []ackhandler.StreamFrame, frames []ackhandler.Frame, encLevel protocol.EncryptionLevel, ecn protocol.ECN, size protocol.ByteCount, isPathMTUProbePacket, isPathProbePacket bool) {
+func (m *MockSentPacketHandler) SentPacket(t monotime.Time, pn protocol.PacketNumber, ack *wire.AckFrame, streamFrames []ackhandler.StreamFrame, frames []ackhandler.Frame, encLevel protocol.EncryptionLevel, ecn protocol.ECN, size protocol.ByteCount, isPathMTUProbePacket, isPathProbePacket bool) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SentPacket", t, pn, largestAcked, streamFrames, frames, encLevel, ecn, size, isPathMTUProbePacket, isPathProbePacket)
+	m.ctrl.Call(m, "SentPacket", t, pn, ack, streamFrames, frames, encLevel, ecn, size, isPathMTUProbePacket, isPathProbePacket)
 }
 
 // SentPacket indicates an expected call of SentPacket.
-func (mr *MockSentPacketHandlerMockRecorder) SentPacket(t, pn, largestAcked, streamFrames, frames, encLevel, ecn, size, isPathMTUProbePacket, isPathProbePacket any) *MockSentPacketHandlerSentPacketCall {
+func (mr *MockSentPacketHandlerMockRecorder) SentPacket(t, pn, ack, streamFrames, frames, encLevel, ecn, size, isPathMTUProbePacket, isPathProbePacket any) *MockSentPacketHandlerSentPacketCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SentPacket", reflect.TypeOf((*MockSentPacketHandler)(nil).SentPacket), t, pn, largestAcked, streamFrames, frames, encLevel, ecn, size, isPathMTUProbePacket, isPathProbePacket)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SentPacket", reflect.TypeOf((*MockSentPacketHandler)(nil).SentPacket), t, pn, ack, streamFrames, frames, encLevel, ecn, size, isPathMTUProbePacket, isPathProbePacket)
 	return &MockSentPacketHandlerSentPacketCall{Call: call}
 }
 
@@ -554,13 +629,13 @@ func (c *MockSentPacketHandlerSentPacketCall) Return() *MockSentPacketHandlerSen
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSentPacketHandlerSentPacketCall) Do(f func(monotime.Time, protocol.PacketNumber, protocol.PacketNumber, []ackhandler.StreamFrame, []ackhandler.Frame, protocol.EncryptionLevel, protocol.ECN, protocol.ByteCount, bool, bool)) *MockSentPacketHandlerSentPacketCall {
+func (c *MockSentPacketHandlerSentPacketCall) Do(f func(monotime.Time, protocol.PacketNumber, *wire.AckFrame, []ackhandler.StreamFrame, []ackhandler.Frame, protocol.EncryptionLevel, protocol.ECN, protocol.ByteCount, bool, bool)) *MockSentPacketHandlerSentPacketCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSentPacketHandlerSentPacketCall) DoAndReturn(f func(monotime.Time, protocol.PacketNumber, protocol.PacketNumber, []ackhandler.StreamFrame, []ackhandler.Frame, protocol.EncryptionLevel, protocol.ECN, protocol.ByteCount, bool, bool)) *MockSentPacketHandlerSentPacketCall {
+func (c *MockSentPacketHandlerSentPacketCall) DoAndReturn(f func(monotime.Time, protocol.PacketNumber, *wire.AckFrame, []ackhandler.StreamFrame, []ackhandler.Frame, protocol.EncryptionLevel, protocol.ECN, protocol.ByteCount, bool, bool)) *MockSentPacketHandlerSentPacketCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

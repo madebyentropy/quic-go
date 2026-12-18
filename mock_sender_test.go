@@ -190,6 +190,42 @@ func (c *MockSenderSendCall) DoAndReturn(f func(*udp.PacketBuffer, uint16, proto
 	return c
 }
 
+// SendOnPath mocks base method.
+func (m *MockSender) SendOnPath(arg0 *udp.PacketBuffer, arg1 *sendRoute, arg2 uint16, arg3 protocol.ECN) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SendOnPath", arg0, arg1, arg2, arg3)
+}
+
+// SendOnPath indicates an expected call of SendOnPath.
+func (mr *MockSenderMockRecorder) SendOnPath(arg0, arg1, arg2, arg3 any) *MockSenderSendOnPathCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendOnPath", reflect.TypeOf((*MockSender)(nil).SendOnPath), arg0, arg1, arg2, arg3)
+	return &MockSenderSendOnPathCall{Call: call}
+}
+
+// MockSenderSendOnPathCall wrap *gomock.Call
+type MockSenderSendOnPathCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSenderSendOnPathCall) Return() *MockSenderSendOnPathCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSenderSendOnPathCall) Do(f func(*udp.PacketBuffer, *sendRoute, uint16, protocol.ECN)) *MockSenderSendOnPathCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSenderSendOnPathCall) DoAndReturn(f func(*udp.PacketBuffer, *sendRoute, uint16, protocol.ECN)) *MockSenderSendOnPathCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SendProbe mocks base method.
 func (m *MockSender) SendProbe(arg0 *udp.PacketBuffer, arg1 net.Addr, arg2 udp.PacketInfo) {
 	m.ctrl.T.Helper()
