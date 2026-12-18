@@ -39,7 +39,7 @@ func TestMultipathReceiveWindowGrowthAfterPathZeroRetirement(t *testing.T) {
 	one.src = &connIDGenerator{}
 	m.preparePackets(one)
 	zero.src.connRunners = nil
-	require.NoError(t, m.abandon(0, now))
+	require.NoError(t, m.abandon(0, 0, now))
 	require.NoError(t, m.expire(zero.drainUntil))
 	require.Nil(t, m.path(0))
 	require.Equal(t, 120*time.Millisecond, m.conn.ConnectionStats().SmoothedRTT)

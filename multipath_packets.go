@@ -146,10 +146,62 @@ func (m *multipath) close(immediate bool, connClosePacket []byte) {
 	}
 }
 
+func (m *multipath) deadline(deadline monotime.Time) monotime.Time {
+	include := func(t monotime.Time) {
+		if !t.IsZero() && t.Before(deadline) {
+			deadline = t
+		}
+	}
+	for _, p := range m.paths {
+		if p.received != nil {
+			include(p.received.GetAlarmTimeout())
+		}
+		if p.draining() {
+			include(p.drainUntil)
+		} else if p.sent != nil {
+			include(p.sent.GetLossDetectionTimeout())
+		}
+		if v := p.probe; v != nil {
+			include(v.expires)
+			if v.sent < len(v.challenges) && p.canProbe(m.conn) {
+				include(v.retry)
+			}
+		}
+	}
+	return deadline
+}
+
+func (m *multipath) tick(now monotime.Time) error {
+	if err := m.expire(now); err != nil {
+		return err
+	}
+	if err := m.handleRequests(now); err != nil {
+		return err
+	}
+	for _, p := range m.paths {
+		if p.draining() || p.sent == nil {
+			continue
+		}
+		timeout := p.sent.GetLossDetectionTimeout()
+		if timeout.IsZero() || timeout.After(now) {
+			continue
+		}
+		if _, err := p.sent.OnPathLossDetectionTimeout(now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Service path-specific work before sending data on the preferred path.
 func (m *multipath) sendProbesAndAcks(now monotime.Time) error {
 	c := m.conn
 	for _, p := range m.paths {
+		if p.probe != nil || len(p.responses) > 0 {
+			if err := m.sendValidation(p, now); err != nil || c.sendQueue.WouldBlock() {
+				return err
+			}
+		}
 		// When path 0 is preferred, the ordinary sender handles its ACKs and PTOs.
 		if !p.usable() || (p == m.preferred && p.id == 0) {
 			continue

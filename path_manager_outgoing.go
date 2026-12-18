@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,10 @@ var errPathDoesNotExist = errors.New("path does not exist")
 
 // Path is a network path.
 type Path struct {
+	mp          *multipath
+	remote      net.Addr
+	info        atomic.Pointer[pathInfo]
+	closed      bool // owned by the multipath connection loop
 	id          pathID
 	pathManager *pathManagerOutgoing
 	tr          *Transport
@@ -35,7 +40,12 @@ type Path struct {
 	abandon    chan struct{}
 }
 
+// Probe validates the path without switching application traffic to it.
+// Canceling validation retires a multipath identity once it has been used.
 func (p *Path) Probe(ctx context.Context) error {
+	if p.mp != nil {
+		return p.request(ctx, probePath)
+	}
 	path := p.pathManager.addPath(p, p.enablePath)
 
 	p.pathManager.enqueueProbe(p)
@@ -66,9 +76,12 @@ func (p *Path) Probe(ctx context.Context) error {
 }
 
 // Switch switches the QUIC connection to this path.
-// It immediately stops sending on the old path, and sends on this new path.
-// It is possible to switch back to the old path without probing it again, until it is closed.
+// With multipath this changes the local preference for new data packets.
+// The peer makes its own selection. Previously queued packets keep their route.
 func (p *Path) Switch() error {
+	if p.mp != nil {
+		return p.request(context.Background(), switchPath)
+	}
 	if err := p.pathManager.switchToPath(p.id); err != nil {
 		switch {
 		case errors.Is(err, ErrPathNotValidated):
@@ -88,9 +101,14 @@ func (p *Path) Switch() error {
 }
 
 // Close abandons a path.
-// It is not possible to close the path that’s currently active.
+// With multipath, closing the selected path switches to a validated alternative
+// or returns ErrLastPath. Close never closes a caller-owned Transport.
+// An ordinary migration path cannot be closed while active.
 // After closing, the path cannot be successfully probed again with [Path.Probe].
 func (p *Path) Close() error {
+	if p.mp != nil {
+		return p.request(context.Background(), closePath)
+	}
 	select {
 	case <-p.abandon:
 		return nil

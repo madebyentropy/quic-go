@@ -26,6 +26,9 @@ type multipath struct {
 	issued            protocol.PathID
 	paths             []*mpPath // increasing IDs, including unused and draining paths
 	preferred         *mpPath
+	receiving         *mpPath
+	requests          chan *pathRequest
+	waiting           []*pathRequest
 	lastPath          *mpPath
 	lastSequence      uint64
 	retired           ConnectionStats
@@ -34,34 +37,41 @@ type multipath struct {
 }
 
 type mpPath struct {
-	id            protocol.PathID
-	src           *connIDGenerator
-	dest          *connIDManager
-	rtt           *utils.RTTStats
-	stats         *utils.ConnectionStats
-	sent          ackhandler.SentPacketHandler
-	received      *ackhandler.ReceivedPacketHandler
-	unpacker      unpacker
-	packer        packer
-	mtu           *mtuFinder
-	route         *sendRoute
-	validated     bool
-	drainUntil    monotime.Time
-	peerAbandoned bool
-	status        *wire.PathStatusFrame
-	advertised    *wire.PathStatusFrame
-	requestedCID  bool
-	pendingRetire []uint64 // CID retirements waiting for peer path credit
+	handle           *Path
+	opened           *pathRequest
+	probe            *pathValidation
+	responses        pathResponses
+	unvalidatedBytes protocol.ByteCount
+	id               protocol.PathID
+	src              *connIDGenerator
+	dest             *connIDManager
+	rtt              *utils.RTTStats
+	stats            *utils.ConnectionStats
+	sent             ackhandler.SentPacketHandler
+	received         *ackhandler.ReceivedPacketHandler
+	unpacker         unpacker
+	packer           packer
+	mtu              *mtuFinder
+	route            *sendRoute
+	validated        bool
+	drainUntil       monotime.Time
+	peerAbandoned    bool
+	status           *wire.PathStatusFrame
+	advertised       *wire.PathStatusFrame
+	requestedCID     bool
+	pendingRetire    []uint64 // CID retirements waiting for peer path credit
 }
 
 // Only publish immutable references to concurrent callers of RemoteAddr
 // and ConnectionStats. All path transitions belong to the connection loop.
 type selectedPath struct {
-	remote net.Addr
-	rtt    *utils.RTTStats
-	stats  *utils.ConnectionStats
-	totals ConnectionStats
-	active []*utils.ConnectionStats
+	current *Path
+	paths   []*Path
+	remote  net.Addr
+	rtt     *utils.RTTStats
+	stats   *utils.ConnectionStats
+	totals  ConnectionStats
+	active  []*utils.ConnectionStats
 }
 
 const migrationCID pathID = 1
@@ -96,9 +106,13 @@ func newMultipath(c *Conn, keys *handshake.MultipathKeys, local, peer protocol.P
 		route: c.conn.currentRoute(), validated: true, stats: &c.connStats,
 	}
 	m := &multipath{
-		conn: c, keys: keys, localMax: local, peerMax: peer,
+		requests: make(chan *pathRequest, 1),
+		conn:     c, keys: keys, localMax: local, peerMax: peer,
 		paths: []*mpPath{initial}, preferred: initial,
 	}
+	initial.handle = &Path{mp: m}
+	initial.updateInfo()
+	m.publish()
 	for id := protocol.PathID(1); id <= local; id++ {
 		m.paths = append(m.paths, &mpPath{id: id})
 	}
@@ -279,6 +293,7 @@ func (m *multipath) handleControl(f wire.Frame, dest protocol.ConnectionID, now 
 	case *wire.PathStatusFrame:
 		if p := m.path(f.PathID); p != nil && !p.draining() && (p.status == nil || f.SequenceNumber > p.status.SequenceNumber) {
 			p.status = f
+			p.updateInfo()
 		}
 	case *wire.PathsBlockedFrame:
 		if f.MaxPathID == m.localMax {
@@ -300,7 +315,7 @@ func (m *multipath) handleControl(f wire.Frame, dest protocol.ConnectionID, now 
 			return p.src.issueNewConnID()
 		}
 	case *wire.PathAbandonFrame:
-		if err := m.abandon(f.PathID, now); err != nil {
+		if err := m.abandon(f.PathID, 0, now); err != nil {
 			return err
 		}
 		// Retain state for three PTOs from the first reciprocal frame,
@@ -328,7 +343,7 @@ func (m *multipath) grant() error {
 	return m.provision()
 }
 
-func (m *multipath) abandon(id protocol.PathID, now monotime.Time) error {
+func (m *multipath) abandon(id protocol.PathID, code uint64, now monotime.Time) error {
 	p := m.path(id)
 	if p == nil || p.draining() {
 		return nil
@@ -341,6 +356,12 @@ func (m *multipath) abandon(id protocol.PathID, now monotime.Time) error {
 		m.selectPath(next)
 	}
 	p.drainUntil = now.Add(3 * m.keys.MaxPTO())
+	p.finishOpen(ErrPathClosed)
+	p.probe, p.responses = nil, nil
+	if p.handle != nil {
+		p.handle.closed = true
+		m.publish()
+	}
 	if p.route != nil {
 		p.route.retired.Store(true)
 	}
@@ -348,7 +369,7 @@ func (m *multipath) abandon(id protocol.PathID, now monotime.Time) error {
 		p.dest.Close()
 	}
 	if id <= m.peerMax {
-		m.conn.queueControlFrame(&wire.PathAbandonFrame{PathID: id})
+		m.conn.queueControlFrame(&wire.PathAbandonFrame{PathID: id, ErrorCode: code})
 	}
 	// Requeue information, never ciphertext. Packet numbers and keys on
 	// the replacement path are unrelated to those on the old path.
@@ -369,8 +390,11 @@ func (m *multipath) selectPath(p *mpPath) {
 // single running total for expired paths instead of retaining their senders.
 func (m *multipath) publish() {
 	p := m.preferred
-	s := &selectedPath{remote: p.route.remote, rtt: p.rtt, stats: p.stats, totals: m.retired}
+	s := &selectedPath{current: p.handle, remote: p.route.remote, rtt: p.rtt, stats: p.stats, totals: m.retired}
 	for _, path := range m.paths {
+		if path.usable() && path.handle != nil {
+			s.paths = append(s.paths, path.handle)
+		}
 		if path.stats != nil {
 			s.active = append(s.active, path.stats)
 		}
