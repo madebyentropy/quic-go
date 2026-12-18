@@ -45,7 +45,7 @@ func TestMultipathReservedPathResetTokens(t *testing.T) {
 	// A validation probe is the first packet to use the replacement CID.
 	p := m.paths[1]
 	p.src, p.rtt = &connIDGenerator{}, m.preferred.rtt
-	m.preparePackets(p)
+	m.preparePackets(p, m.newUnpacker(p.id))
 	cid := p.dest.Get()
 	token := protocol.StatelessResetToken{12}
 	require.False(t, m.statelessReset(token))

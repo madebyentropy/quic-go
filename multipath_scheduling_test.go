@@ -165,7 +165,7 @@ func testSelectedRebindingPath(t *testing.T) (*multipath, func(seq, retire byte)
 	m, offer := testRebindingCIDs(t)
 	p := m.paths[1]
 	p.src = &connIDGenerator{}
-	m.preparePackets(p)
+	m.preparePackets(p, m.newUnpacker(p.id))
 	m.paths[0].mtu = newMTUDiscoverer(m.paths[0].rtt, 1200, 1400, nil)
 	m.selectPath(p)
 	return m, offer

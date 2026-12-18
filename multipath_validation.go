@@ -174,7 +174,7 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 			}
 			continue
 		}
-		m.preparePackets(next)
+		m.preparePackets(next, m.newUnpacker(next.id))
 		next.startValidation(h.remote, udp.PacketInfo{}, now)
 		next.route.wake = m.conn.scheduleSending
 		next.updateInfo()
@@ -209,6 +209,12 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 			err = ErrPathValidationFailed
 		}
 		if err != nil {
+			if p.probe.recovery != nil {
+				// A failed check of an alternative says nothing about the
+				// path carrying data. Keep both available for later probes.
+				p.probe = nil
+				continue
+			}
 			p.finishOpen(err)
 			if err := m.abandon(p.id, 0x3e76, now); err != nil {
 				return err
@@ -235,9 +241,45 @@ func (m *multipath) atCapacity() bool {
 const maxPathChallenges = 5
 
 type pathValidation struct {
+	recovery       *pathFailure
 	challenges     [maxPathChallenges][8]byte
 	sent           int
 	retry, expires monotime.Time
+}
+
+// The return path of a PATH_ACK can fail while the data path still works.
+// Before permanently retiring a path, require a fresh round trip on a
+// replacement. A new ACK cancels this attempt, including delayed responses.
+type pathFailure struct {
+	confirmed *mpPath
+}
+
+func (m *multipath) checkAlternatives(failed *mpPath, now monotime.Time) {
+	if failed.failure == nil {
+		failed.failure = &pathFailure{}
+	}
+	for _, p := range m.paths {
+		if p == failed || !p.usable() || p.probe != nil {
+			continue
+		}
+		p.probe = &pathValidation{
+			retry: now, expires: now.Add(3 * max(p.rtt.PTO(true), time.Second)),
+			recovery: failed.failure,
+		}
+	}
+}
+
+func (m *multipath) clearFailure(p *mpPath) {
+	p.lastPTOSend = 0
+	if p.failure == nil {
+		return
+	}
+	for _, other := range m.paths {
+		if other.probe != nil && other.probe.recovery == p.failure {
+			other.probe = nil
+		}
+	}
+	p.failure = nil
 }
 
 func (p *mpPath) startValidation(remote net.Addr, info udp.PacketInfo, now monotime.Time) {
@@ -266,14 +308,25 @@ func (m *multipath) validate(f *wire.PathResponseFrame, now monotime.Time) bool 
 	if m.rebinding || p.probe.match(f, now) < 0 || p.opened != nil && p.opened.ctx.Err() != nil {
 		return false
 	}
+	recovery := p.probe.recovery
 	p.probe = nil
+	if recovery != nil {
+		recovery.confirmed = p
+		return true
+	}
 	p.validated = true
 	p.issueToken = m.conn.perspective == protocol.PerspectiveServer
 	if p.handle == nil {
 		p.handle = &Path{mp: m}
 	}
 	p.updateInfo()
-	m.publish()
+	if !m.preferred.usable() {
+		// A different validation may finish first while the server is
+		// waiting for a replacement for its last path.
+		m.selectPath(p)
+	} else {
+		m.publish()
+	}
 	p.finishOpen(nil)
 	if !m.conn.config.DisablePathMTUDiscovery && p.writer.capabilities().DF {
 		p.mtu.Start(now)
