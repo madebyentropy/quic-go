@@ -103,8 +103,12 @@ func (h *sendQueue) Run() error {
 			switch {
 			case e.route == nil:
 				err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
-			case !e.route.retired.Load():
-				err = h.conn.WriteOnRoute(e.buf.Data, e.route, e.gsoSize, e.ecn)
+			case !e.route.retired.Load() && e.route.writeErr.Load() == nil:
+				writer := e.route.writer
+				if writer == nil {
+					writer = h.conn
+				}
+				err = writer.WriteOnRoute(e.buf.Data, e.route, e.gsoSize, e.ecn)
 			}
 			e.buf.Release()
 			if err != nil {
@@ -113,7 +117,14 @@ func (h *sendQueue) Run() error {
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
 				if !udp.IsSendMsgSizeErr(err) {
-					return err
+					if e.route == nil || e.route.wake == nil {
+						return err
+					}
+					// Report this route's failure to the connection loop. The
+					// queue may still have packets for a healthy socket.
+					cause := err
+					e.route.writeErr.Store(&cause)
+					e.route.wake()
 				}
 			}
 			select {

@@ -26,10 +26,13 @@ type sendConn interface {
 // A queued packet keeps the address and source interface it was built for,
 // even if migration completes while the writer is handing it to the socket.
 type sendRoute struct {
-	remote  net.Addr
-	info    udp.PacketInfo
-	oob     []byte
-	retired atomic.Bool
+	writer   sendConn
+	wake     func()
+	writeErr atomic.Pointer[error]
+	remote   net.Addr
+	info     udp.PacketInfo
+	oob      []byte
+	retired  atomic.Bool
 }
 
 func newSendRoute(remote net.Addr, info udp.PacketInfo) *sendRoute {
@@ -57,19 +60,21 @@ type sconn struct {
 
 var _ sendConn = &sconn{}
 
-func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.Logger) *sconn {
-	localAddr := c.LocalAddr()
+func localAddrForRoute(localAddr net.Addr, info udp.PacketInfo) net.Addr {
 	if info.Addr.IsValid() {
 		if udpAddr, ok := localAddr.(*net.UDPAddr); ok {
 			addrCopy := *udpAddr
 			addrCopy.IP = info.Addr.AsSlice()
-			localAddr = &addrCopy
+			return &addrCopy
 		}
 	}
+	return localAddr
+}
 
+func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.Logger) *sconn {
 	sc := &sconn{
 		Conn:      c,
-		localAddr: localAddr,
+		localAddr: localAddrForRoute(c.LocalAddr(), info),
 		logger:    logger,
 	}
 	sc.route.Store(newSendRoute(remote, info))
@@ -89,7 +94,7 @@ func (c *sconn) WriteOnRoute(p []byte, route *sendRoute, gsoSize uint16, ecn pro
 			c.logger.Debugf("GSO failed when sending to %s", route.remote)
 		}
 		// send out the packets one by one
-		for len(p) > 0 {
+		for len(p) > 0 && !route.retired.Load() {
 			l := min(len(p), int(gsoSize))
 			if err := c.writePacket(p[:l], route.remote, route.oob, 0, ecn); err != nil {
 				return err

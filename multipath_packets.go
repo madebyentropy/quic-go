@@ -36,7 +36,7 @@ func (m *multipath) preparePackets(p *mpPath) {
 	p.stats = &utils.ConnectionStats{}
 	size := min(c.initialPathPacketSize(), c.maxMTU())
 	p.sent = ackhandler.NewSentPacketHandler(0, size, p.rtt, p.stats,
-		true, false, c.ignorePacketsBelow, c.perspective, c.qlogger, c.logger)
+		true, p.writer != nil && p.writer.capabilities().ECN, c.ignorePacketsBelow, c.perspective, c.qlogger, c.logger)
 	now := monotime.Now()
 	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
 		p.sent.DropPackets(level, now)
@@ -236,7 +236,7 @@ func (m *multipath) sendData(p *mpPath, now monotime.Time) error {
 					return err
 				}
 				m.send(p, packet, buf, now)
-			} else if c.conn.capabilities().GSO {
+			} else if p.writer.capabilities().GSO {
 				more, err := m.sendGSOBatch(p, now)
 				if err != nil || !more {
 					return err
@@ -327,8 +327,12 @@ func (m *multipath) send(p *mpPath, packet shortHeaderPacket, buf *udp.PacketBuf
 }
 
 func (m *multipath) sendOnRoute(p *mpPath, route *sendRoute, packet shortHeaderPacket, buf *udp.PacketBuffer, now monotime.Time) {
-	m.register(p, packet, protocol.ECNNon, buf.Len(), now)
-	m.conn.sendQueue.SendOnPath(buf, route, 0, protocol.ECNUnsupported)
+	ecn := protocol.ECNUnsupported
+	if !packet.IsPathProbePacket && p.writer.capabilities().ECN {
+		ecn = p.sent.ECNMode(true)
+	}
+	m.register(p, packet, ecn, buf.Len(), now)
+	m.conn.sendQueue.SendOnPath(buf, route, 0, ecn)
 }
 
 func (m *multipath) register(p *mpPath, packet shortHeaderPacket, ecn protocol.ECN, size protocol.ByteCount, now monotime.Time) {
@@ -362,6 +366,9 @@ func (c *Conn) queueOutgoingPacket(buf *udp.PacketBuffer, gsoSize uint16, ecn pr
 
 func (m *multipath) sendClose(e error) ([]byte, error) {
 	p := m.preferred
+	if p.route.writeErr.Load() != nil {
+		return nil, nil
+	}
 	var packet *coalescedPacket
 	var err error
 	if app, ok := errors.AsType[*qerr.ApplicationError](e); ok {
@@ -376,5 +383,5 @@ func (m *multipath) sendClose(e error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return packet.buffer.Data, m.conn.conn.WriteTo(packet.buffer.Data, p.route.remote, p.route.info)
+	return packet.buffer.Data, p.writer.WriteTo(packet.buffer.Data, p.route.remote, p.route.info)
 }

@@ -204,3 +204,81 @@ func TestMultipathCancelAndReplaceOnSameTuple(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "replacement", string(data))
 }
+
+func TestMultipathTransportClose(t *testing.T) {
+	for _, original := range []bool{true, false} {
+		name := "additional"
+		if original {
+			name = "original"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			cfg := getQuicConfig(&quic.Config{EnableMultipath: true, Versions: []quic.Version{version}})
+			l, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), cfg)
+			require.NoError(t, err)
+			defer l.Close()
+			one := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+			defer one.Close()
+			// The second transport doesn't support OOB or ECN.
+			two := &quic.Transport{Conn: struct{ net.PacketConn }{newUDPConnLocalhost(t)}}
+			defer two.Close()
+			client, err := one.Dial(ctx, l.Addr(), getTLSClientConfig(), cfg)
+			require.NoError(t, err)
+			defer client.CloseWithError(0, "")
+			server, err := l.Accept(ctx)
+			require.NoError(t, err)
+			defer server.CloseWithError(0, "")
+			first := client.CurrentPath()
+			second, err := client.AddPath(two)
+			require.NoError(t, err)
+			require.NoError(t, second.Probe(ctx))
+			require.Eventually(t, func() bool { return len(server.Paths()) == 2 }, time.Second, time.Millisecond)
+			require.Equal(t, two.Conn.LocalAddr().String(), server.Paths()[1].RemoteAddr().String())
+			require.Equal(t, two.Conn.LocalAddr().String(), second.LocalAddr().String())
+			lost, survivor := two, first
+			if original {
+				lost, survivor = one, second
+			} else {
+				require.NoError(t, second.Switch())
+			}
+			out, err := client.OpenStreamSync(ctx)
+			require.NoError(t, err)
+			d, _ := ctx.Deadline()
+			require.NoError(t, out.SetDeadline(d))
+			_, err = out.Write([]byte("a"))
+			require.NoError(t, err)
+			in, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, in.SetDeadline(d))
+			var firstByte [1]byte
+			_, err = io.ReadFull(in, firstByte[:])
+			require.NoError(t, err)
+			require.Equal(t, "a", string(firstByte[:]))
+			require.NoError(t, lost.Close())
+			require.Same(t, survivor, client.CurrentPath())
+			require.Equal(t, survivor.LocalAddr().String(), client.LocalAddr().String())
+			require.Len(t, client.Paths(), 1)
+			_, err = out.Write([]byte("b"))
+			require.NoError(t, err)
+			require.NoError(t, out.Close())
+			b, err := io.ReadAll(in)
+			require.NoError(t, err)
+			require.Equal(t, "b", string(b))
+			require.Eventually(t, func() bool { return len(server.Paths()) == 1 }, time.Second, time.Millisecond)
+			_, err = in.Write([]byte("ab"))
+			require.NoError(t, err)
+			require.NoError(t, in.Close())
+			reply, err := io.ReadAll(out)
+			require.NoError(t, err)
+			require.Equal(t, "ab", string(reply))
+			// The caller still owns the socket, and a closed transport
+			// cannot be reattached to this connection.
+			require.NoError(t, lost.Conn.SetDeadline(time.Time{}))
+			path, err := client.AddPath(lost)
+			require.NoError(t, err)
+			require.ErrorIs(t, path.Probe(ctx), quic.ErrTransportClosed)
+			require.Same(t, survivor, client.CurrentPath())
+		})
+	}
+}
