@@ -93,7 +93,7 @@ func (a *pathMigration) reorderedCID(d *connIDManager, f *wire.NewConnectionIDFr
 func (m *multipath) updateCIDAvailability(p *mpPath) {
 	d := p.dest
 	blocked := d.activeSequenceNumber < d.highestRetired
-	if !blocked && p.route != nil && p.route.retired.Load() {
+	if !blocked && !p.disabled && p.route != nil && p.route.retired.Load() {
 		route := newSendRoute(p.route.remote, p.route.info)
 		route.writer, route.wake = p.writer, p.route.wake
 		p.route = route

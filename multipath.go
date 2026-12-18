@@ -61,6 +61,7 @@ type mpPath struct {
 	mtu               *mtuFinder
 	route             *sendRoute
 	validated         bool
+	disabled          bool // application has stopped all use of this path
 	drainUntil        monotime.Time
 	peerAbandoned     bool
 	status            *wire.PathStatusFrame
@@ -86,7 +87,7 @@ type selectedPath struct {
 
 func (p *mpPath) draining() bool { return !p.drainUntil.IsZero() }
 
-func (p *mpPath) usable() bool { return p.validated && !p.cidBlocked && !p.draining() }
+func (p *mpPath) usable() bool { return p.validated && !p.disabled && !p.cidBlocked && !p.draining() }
 
 // The scheduler scans all paths much more often than it looks up a
 // particular ID. MaxPaths bounds the scan even after many replacements.
@@ -393,6 +394,32 @@ func (m *multipath) grant() error {
 	return m.provision()
 }
 
+func (m *multipath) disable(p *mpPath) {
+	if p.disabled {
+		return
+	}
+	p.disabled = true
+	p.route.retired.Store(true)
+	if p.migration != nil {
+		p.migration.route.retired.Store(true)
+		p.dest.RetireConnIDForPath(migrationCID)
+		p.migration = nil
+	}
+	m.clearFailure(p)
+	p.probe, p.responses = nil, nil
+	p.finishOpen(ErrPathClosed)
+	// Return outstanding frames to the connection now, even if there's
+	// no route for retransmission yet. Don't wait for a PTO on this path.
+	p.sent.AbandonPath()
+	if m.preferred == p {
+		if next := m.alternative(p); next != nil {
+			m.selectPath(next)
+			return
+		}
+	}
+	m.publish()
+}
+
 func (m *multipath) abandon(id protocol.PathID, code uint64, now monotime.Time) error {
 	p := m.path(id)
 	if p == nil || p.draining() {
@@ -437,7 +464,7 @@ func (m *multipath) abandon(id protocol.PathID, code uint64, now monotime.Time) 
 	}
 	// Requeue information, never ciphertext. Packet numbers and keys on
 	// the replacement path are unrelated to those on the old path.
-	if p.sent != nil {
+	if !p.disabled && p.sent != nil {
 		p.sent.AbandonPath()
 	}
 	return nil

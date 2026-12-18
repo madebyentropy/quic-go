@@ -20,6 +20,7 @@ const (
 	probePath pathOperation = iota
 	switchPath
 	closePath
+	disablePath
 	advertiseBackup
 	advertiseAvailable
 )
@@ -84,12 +85,16 @@ func (m *multipath) request(r *pathRequest, now monotime.Time) (pending bool, er
 		return false, ErrPathClosed
 	}
 	i := h.info.Load()
-	if r.op == closePath {
+	if r.op == disablePath || r.op == closePath {
 		if i == nil {
 			h.closed = true
 			return false, nil
 		}
-		if i.path.usable() && m.alternative(i.path) == nil {
+		if r.op == disablePath {
+			m.disable(i.path)
+			return false, nil
+		}
+		if (i.path.usable() || i.path == m.preferred) && m.alternative(i.path) == nil {
 			return false, ErrLastPath
 		}
 		return false, m.abandon(i.path.id, 0x3e, now)
@@ -109,7 +114,7 @@ func (m *multipath) request(r *pathRequest, now monotime.Time) (pending bool, er
 		m.selectPath(i.path)
 	case advertiseBackup, advertiseAvailable:
 		return false, m.advertise(i.path, r.op == advertiseBackup)
-	case probePath, closePath:
+	case probePath, closePath, disablePath:
 	}
 	return false, nil
 }
@@ -182,7 +187,7 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 	clear(m.waiting[len(waiting):])
 	m.waiting = waiting
 	for _, p := range m.paths {
-		if p.draining() {
+		if p.disabled || p.draining() {
 			continue
 		}
 		if p.route != nil {
@@ -335,7 +340,7 @@ func (m *multipath) validate(f *wire.PathResponseFrame, now monotime.Time) bool 
 }
 
 func (p *mpPath) canProbe(c *Conn) bool {
-	return !p.draining() && !p.cidBlocked && p.dest != nil && (p.validated || c.perspective == protocol.PerspectiveClient || p.unvalidatedBytes >= protocol.MinInitialPacketSize)
+	return !p.disabled && !p.draining() && !p.cidBlocked && p.dest != nil && (p.validated || c.perspective == protocol.PerspectiveClient || p.unvalidatedBytes >= protocol.MinInitialPacketSize)
 }
 
 // Keep challenges on their original route, with the same queue limit as

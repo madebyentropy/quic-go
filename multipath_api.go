@@ -122,6 +122,24 @@ func (p *Path) PeerStatus() PathStatus {
 	return PathStatusUnknown
 }
 
+// Disable stops using this multipath path locally, even when it is the last
+// usable path. It drops incoming packets and pending sends on this path.
+// A write already in progress can still complete. Disable doesn't notify
+// the peer. Reliable data is retransmitted on a usable path.
+//
+// The connection can wait for a fresh path within its normal idle timeout.
+// Recovery without a working path needs unused path IDs and connection IDs
+// already exchanged by both peers. A disabled path can't be used again.
+// The client can close the old Transport and use [Conn.AddPathTo] with
+// a new one. Once a replacement is available, call [Path.Close] to retire
+// the disabled ID.
+func (p *Path) Disable() error {
+	if p.mp == nil {
+		return ErrMultipathNotNegotiated
+	}
+	return p.request(context.Background(), disablePath)
+}
+
 // AdvertiseStatus asks the peer to treat this path as available or backup.
 // The peer can ignore the request. It doesn't change local sending.
 func (p *Path) AdvertiseStatus(status PathStatus) error {
