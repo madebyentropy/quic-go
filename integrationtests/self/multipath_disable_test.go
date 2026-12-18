@@ -88,19 +88,36 @@ func TestMultipathDisableAndReplace(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "before", string(prefix[:]))
 
-		// Let validation and delayed ACKs finish before sampling the sockets.
+		// Let validation and delayed ACKs finish before disabling paths.
 		time.Sleep(100 * time.Millisecond)
 		cp, sp := client.Paths(), server.Paths()
 		require.Len(t, cp, 3)
 		require.Len(t, sp, 3)
-		var frozen [3]simnet.ConnStats
-		for i := range 2 {
-			frozen[i] = sockets[i].Stats()
+		// Disable is local. Until the server disables its path, it can still
+		// send packets (e.g. replacement CIDs) to the client's UDP socket.
+		// The client must neither process those packets nor send any more.
+		var clientSent [3]int
+		var clientReceived, serverSent [3]uint64
+		disableClient := func(i int) {
+			t.Helper()
+			clientSent[i] = sockets[i].Stats().PacketsSent
+			clientReceived[i] = cp[i].Stats().PacketsReceived
 			require.NoError(t, cp[i].Disable())
+		}
+		disableServer := func(i int) {
+			t.Helper()
+			serverSent[i] = sp[i].Stats().PacketsSent
+			require.NoError(t, sp[i].Disable())
+		}
+		for i := range 2 {
+			disableClient(i)
 			// Give a PATH_ABANDON on a surviving path time to reach the peer.
 			time.Sleep(50 * time.Millisecond)
 			require.Len(t, server.Paths(), 3-i)
-			require.NoError(t, sp[i].Disable())
+			disableServer(i)
+			// Let the server retransmit outstanding frames on the next path
+			// before sampling its socket or disabling that path too.
+			synctest.Wait()
 		}
 		require.Same(t, cp[2], client.CurrentPath())
 		require.Same(t, sp[2], server.CurrentPath())
@@ -111,12 +128,11 @@ func TestMultipathDisableAndReplace(t *testing.T) {
 		_, err = out.Write([]byte("in flight/"))
 		require.NoError(t, err)
 		synctest.Wait()
-		frozen[2] = sockets[2].Stats()
-		require.Greater(t, frozen[2].PacketsSent, before.PacketsSent)
+		require.Greater(t, sockets[2].Stats().PacketsSent, before.PacketsSent)
 		require.Positive(t, cp[2].Stats().BytesInFlight)
 		require.Equal(t, serverBefore, remote.Stats())
-		require.NoError(t, cp[2].Disable())
-		require.NoError(t, sp[2].Disable())
+		disableClient(2)
+		disableServer(2)
 		requireMultipathPaused(t, client, server)
 		_, err = out.Write([]byte("queued/"))
 		require.NoError(t, err)
@@ -124,7 +140,9 @@ func TestMultipathDisableAndReplace(t *testing.T) {
 		checkSilent := func() {
 			t.Helper()
 			for i, socket := range sockets {
-				require.Equal(t, frozen[i], socket.Stats(), "traffic on disabled path %d", i)
+				require.Equal(t, clientSent[i], socket.Stats().PacketsSent, "client sent on disabled path %d", i)
+				require.Equal(t, clientReceived[i], cp[i].Stats().PacketsReceived, "client processed a packet on disabled path %d", i)
+				require.Equal(t, serverSent[i], sp[i].Stats().PacketsSent, "server sent on disabled path %d", i)
 			}
 		}
 		// The late packet reaches the socket, but must not deliver data or
