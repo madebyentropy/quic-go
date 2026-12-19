@@ -73,6 +73,9 @@ type Transport struct {
 	//    This allows the remote node to speed up its loss detection and recovery.
 	// 3. It uses batched syscalls (recvmmsg) to more efficiently receive packets from the socket.
 	// 4. It uses Generic Segmentation Offload (GSO) to efficiently send batches of packets (on Linux).
+	// 5. On Linux, a *net.UDPConn read directly by the Transport can also use Generic
+	//    Receive Offload (GRO). Set QUIC_GO_DISABLE_GRO=true to leave the socket setting
+	//    alone. Datagrams are still split if the caller already enabled GRO.
 	//
 	// After passing the connection to the Transport, it's invalid to call [net.PacketConn.ReadFrom],
 	// [net.PacketConn.WriteTo], [OOBCapablePacketConn.ReadMsgUDP], or
@@ -540,6 +543,9 @@ func (t *Transport) close(e error) {
 }
 
 func (t *Transport) listen(conn udp.Conn) {
+	if restore := udp.EnableGRO(conn); restore != nil {
+		defer restore()
+	}
 	for {
 		p, err := conn.ReadPacket()
 		//nolint:staticcheck // SA1019 ignore this!

@@ -154,6 +154,9 @@ func (c *oobConn) ReadPacket() (Packet, error) {
 
 		n, err := c.batchConn.ReadBatch(c.messages, 0)
 		if n == 0 || err != nil {
+			// On a temporary error the next call must retry the read,
+			// not dispatch the empty or stale slots we just supplied.
+			c.messages = c.messages[:0]
 			return Packet{}, err
 		}
 		c.messages = c.messages[:n]

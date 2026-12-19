@@ -2,6 +2,8 @@
 
 package udp
 
+func EnableGRO(Conn) func() { return nil }
+
 func forceSetReceiveBuffer(c any, bytes int) error { return nil }
 func forceSetSendBuffer(c any, bytes int) error    { return nil }
 
