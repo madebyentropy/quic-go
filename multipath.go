@@ -15,10 +15,7 @@ import (
 	"github.com/madebyentropy/quic-go/internal/wire"
 )
 
-// The connection loop owns all path state. Limit the number of slots,
-// including unused and draining ones, independently of the peer's offer.
-const maxAdditionalPaths = 8
-
+// The connection loop owns all path state.
 type multipath struct {
 	conn              *Conn
 	keys              *handshake.MultipathKeys
@@ -81,7 +78,7 @@ func (p *mpPath) draining() bool { return !p.drainUntil.IsZero() }
 func (p *mpPath) usable() bool { return p.validated && !p.draining() }
 
 // The scheduler scans all paths much more often than it looks up a
-// particular ID. Keep at most nine entries, even after many replacements.
+// particular ID. MaxPaths bounds the scan even after many replacements.
 func (m *multipath) path(id protocol.PathID) *mpPath {
 	for _, p := range m.paths {
 		if p.id == id {
@@ -331,9 +328,12 @@ func (m *multipath) handleControl(f wire.Frame, dest protocol.ConnectionID, now 
 }
 
 func (m *multipath) grant() error {
+	if m.localMax == math.MaxUint32 || uint32(len(m.paths)) >= m.conn.config.maxPaths() {
+		return nil
+	}
 	// Bound unissued slots too: each gap requires a reciprocal
 	// PATH_ABANDON when the peer eventually raises its limit.
-	if m.localMax == math.MaxUint32 || len(m.paths) >= maxAdditionalPaths+1 || m.localMax-m.issued >= maxAdditionalPaths {
+	if uint32(m.localMax-m.issued) >= m.conn.config.maxPathBatch()-1 {
 		return nil
 	}
 	m.localMax++

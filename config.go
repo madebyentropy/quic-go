@@ -10,11 +10,22 @@ import (
 	"github.com/madebyentropy/quic-go/quicvarint"
 )
 
+func (c *Config) maxPaths() uint32 {
+	return cmp.Or(c.MaxPaths, 9)
+}
+
+// At the handshake or when peer credit arrives, we queue two connection
+// IDs per additional path. Leave half the queue for other control frames.
+func (c *Config) maxPathBatch() uint32 {
+	return min(c.maxPaths(), maxControlFrames/4)
+}
+
 func (c *Config) initialMaxPathID() *protocol.PathID {
 	if !c.EnableMultipath {
 		return nil
 	}
-	return new(protocol.PathID(cmp.Or(c.InitialMaxPaths, 2) - 1))
+	paths := cmp.Or(c.InitialMaxPaths, min(c.maxPaths(), 2))
+	return new(protocol.PathID(paths - 1))
 }
 
 // Clone clones a Config.
@@ -61,11 +72,14 @@ func validateConfig(config *Config) error {
 	if config.InitialPacketSize > protocol.MaxPacketBufferSize {
 		config.InitialPacketSize = protocol.MaxPacketBufferSize
 	}
-	if config.InitialMaxPaths > maxAdditionalPaths+1 {
-		return fmt.Errorf("InitialMaxPaths exceeds %d", maxAdditionalPaths+1)
+	if limit := config.maxPathBatch(); config.InitialMaxPaths > limit {
+		return fmt.Errorf("InitialMaxPaths exceeds %d", limit)
 	}
 	if !config.EnableMultipath && config.InitialMaxPaths != 0 {
 		return errors.New("InitialMaxPaths requires EnableMultipath")
+	}
+	if !config.EnableMultipath && config.MaxPaths != 0 {
+		return errors.New("MaxPaths requires EnableMultipath")
 	}
 	// check that all QUIC versions are actually supported
 	for _, v := range config.Versions {
@@ -141,6 +155,7 @@ func populateConfig(config *Config) *Config {
 		EnableDatagrams:                  config.EnableDatagrams,
 		EnableMultipath:                  config.EnableMultipath,
 		InitialMaxPaths:                  config.InitialMaxPaths,
+		MaxPaths:                         config.MaxPaths,
 		InitialPacketSize:                config.InitialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,

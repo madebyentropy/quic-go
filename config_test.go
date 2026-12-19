@@ -124,6 +124,8 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 			f.SetBool(true)
 		case "InitialMaxPaths":
 			f.SetUint(3)
+		case "MaxPaths":
+			f.SetUint(32)
 		case "DisableVersionNegotiationPackets":
 			f.Set(reflect.ValueOf(true))
 		case "InitialPacketSize":

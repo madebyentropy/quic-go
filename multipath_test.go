@@ -92,22 +92,55 @@ func TestMultipathCreditBounded(t *testing.T) {
 	for range 100 {
 		require.NoError(t, m.grant())
 	}
-	require.Len(t, m.paths, maxAdditionalPaths+1)
-	require.Equal(t, protocol.PathID(maxAdditionalPaths), m.localMax)
+	require.Len(t, m.paths, 9)
+	require.Equal(t, protocol.PathID(8), m.localMax)
 	m.localMax = math.MaxUint32
+	m.issued = m.localMax
 	m.paths = m.paths[:len(m.paths)-1]
 	require.NoError(t, m.grant())
 	require.Equal(t, protocol.PathID(math.MaxUint32), m.localMax)
 }
 
+func TestMultipathPendingProbesBounded(t *testing.T) {
+	m := testMultipath(t)
+	m.conn.config.MaxPaths = 32
+	probe := func() (bool, error) {
+		return m.request(&pathRequest{op: probePath, handle: &Path{mp: m}, ctx: t.Context()}, monotime.Now())
+	}
+	for range 31 {
+		pending, err := probe()
+		require.NoError(t, err)
+		require.True(t, pending)
+	}
+	pending, err := probe()
+	require.ErrorIs(t, err, ErrPathLimitReached)
+	require.False(t, pending)
+}
+
 func TestMultipathConfiguration(t *testing.T) {
 	require.Nil(t, (&Config{}).initialMaxPathID())
 	require.Error(t, validateConfig(&Config{InitialMaxPaths: 2}))
+	require.Error(t, validateConfig(&Config{MaxPaths: 32}))
 	require.Error(t, validateConfig(&Config{EnableMultipath: true, InitialMaxPaths: 10}))
-	for count, want := range map[uint32]protocol.PathID{0: 1, 1: 0, 3: 2, 9: 8} {
-		c := &Config{EnableMultipath: true, InitialMaxPaths: count}
+	require.Error(t, validateConfig(&Config{EnableMultipath: true, InitialMaxPaths: 3, MaxPaths: 2}))
+	require.Error(t, validateConfig(&Config{EnableMultipath: true, InitialMaxPaths: 4097, MaxPaths: math.MaxUint32}))
+	for _, tc := range []struct {
+		initial, max uint32
+		want         protocol.PathID
+	}{
+		{0, 0, 1},
+		{1, 0, 0},
+		{3, 0, 2},
+		{9, 0, 8},
+		{0, 1, 0},
+		{0, 32, 1},
+		{3, 32, 2},
+		{32, 32, 31},
+		{4096, math.MaxUint32, 4095},
+	} {
+		c := &Config{EnableMultipath: true, InitialMaxPaths: tc.initial, MaxPaths: tc.max}
 		require.NoError(t, validateConfig(c))
-		require.Equal(t, want, *populateConfig(c).initialMaxPathID())
+		require.Equal(t, tc.want, *populateConfig(c).initialMaxPathID())
 	}
 }
 

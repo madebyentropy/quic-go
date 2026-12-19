@@ -81,7 +81,7 @@ func (m *multipath) request(r *pathRequest, now monotime.Time) (pending bool, er
 		return false, m.abandon(i.path.id, 0x3e, now)
 	}
 	if r.op == probePath && i == nil {
-		if len(m.waiting) >= maxAdditionalPaths {
+		if uint32(len(m.waiting)) >= m.conn.config.maxPaths()-1 {
 			return false, ErrPathLimitReached
 		}
 		m.waiting = append(m.waiting, r)
@@ -168,7 +168,7 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 }
 
 func (m *multipath) atCapacity() bool {
-	if len(m.paths) < maxAdditionalPaths+1 && m.localMax < 1<<32-1 {
+	if uint32(len(m.paths)) < m.conn.config.maxPaths() && m.localMax < 1<<32-1 {
 		return false
 	}
 	for _, p := range m.paths {
