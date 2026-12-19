@@ -21,7 +21,11 @@ type callbackTracker struct {
 
 func (t *callbackTracker) WasCalled() bool { return *t.called }
 
-func getFrameSorterTestCallback(t *testing.T) (func(), callbackTracker) {
+type putBackFunc func()
+
+func (f putBackFunc) PutBack() { f() }
+
+func getFrameSorterTestCallback(t *testing.T) (putBackFunc, callbackTracker) {
 	var called bool
 	cb := func() {
 		if called {
@@ -57,7 +61,7 @@ func TestFrameSorterSimpleCases(t *testing.T) {
 	require.Equal(t, []byte("foo"), data)
 	require.Zero(t, offset)
 	require.NotNil(t, doneCb)
-	doneCb()
+	doneCb.PutBack()
 	require.True(t, t1.WasCalled())
 	require.False(t, t2.WasCalled())
 	require.True(t, s.HasMoreData())
@@ -66,7 +70,7 @@ func TestFrameSorterSimpleCases(t *testing.T) {
 	require.Equal(t, []byte("bar"), data)
 	require.Equal(t, protocol.ByteCount(3), offset)
 	require.NotNil(t, doneCb)
-	doneCb()
+	doneCb.PutBack()
 	require.True(t, t2.WasCalled())
 	require.False(t, s.HasMoreData())
 
@@ -1493,7 +1497,7 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 		require.Equal(t, offset, protocol.ByteCount(len(read)))
 		read = append(read, b...)
 		if cb != nil {
-			cb()
+			cb.PutBack()
 		}
 	}
 
@@ -1658,7 +1662,7 @@ func frameSorterFuzzPop(t *testing.T, s *frameSorter, streamData []byte, receive
 	require.LessOrEqual(t, end, protocol.ByteCount(len(streamData)))
 	require.Equal(t, streamData[readPos:end], data)
 	if cb != nil {
-		cb()
+		cb.PutBack()
 	}
 	require.Equal(t, hasMoreData(received[int(end):]), s.HasMoreData())
 	return end
