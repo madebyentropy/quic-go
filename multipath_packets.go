@@ -103,7 +103,7 @@ func (m *multipath) ackPath(now monotime.Time, onlyIfQueued bool) int {
 	for offset := range m.paths {
 		i := (m.nextAck + offset) % len(m.paths)
 		p := m.paths[i]
-		if p.received == nil || !p.received.AckPending() {
+		if p.disabled || p.received == nil || !p.received.AckPending() {
 			continue
 		}
 		if p.draining() || p.received.AckDue(now) {
@@ -158,12 +158,12 @@ func (m *multipath) deadline(deadline monotime.Time) monotime.Time {
 		}
 	}
 	for _, p := range m.paths {
-		if p.received != nil && m.preferred.usable() {
+		if !p.disabled && p.received != nil && m.preferred.usable() {
 			include(p.received.GetAlarmTimeout())
 		}
 		if p.draining() {
 			include(p.drainUntil)
-		} else if p.sent != nil {
+		} else if !p.disabled && p.sent != nil {
 			include(p.sent.GetLossDetectionTimeout())
 		}
 		if v := p.probe; v != nil {
@@ -190,7 +190,7 @@ func (m *multipath) tick(now monotime.Time) error {
 		return err
 	}
 	for _, p := range m.paths {
-		if p.draining() || p.sent == nil {
+		if p.disabled || p.draining() || p.sent == nil {
 			continue
 		}
 		if p.failure != nil && p.failure.confirmed != nil && p.failure.confirmed.usable() {

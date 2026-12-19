@@ -54,13 +54,16 @@ func (m *multipath) onTransport(p *mpPath, source pathID) bool {
 // so that a switch never chooses a sibling on the same failed socket.
 func (m *multipath) removeTransport(t *Transport, cause error, now monotime.Time) error {
 	for _, p := range m.paths {
-		if p.route != nil && p.transport == t && p != m.preferred {
+		if !p.disabled && p.route != nil && p.transport == t && p != m.preferred {
 			if err := m.failPath(p, cause, now); err != nil {
 				return err
 			}
 		}
 	}
-	if m.preferred.transport == t {
+	// Once the application has disabled a path, the client can discard
+	// its socket before it has a replacement. The connection still owns
+	// the unused IDs and will bind them when Probe picks a new socket.
+	if !m.preferred.disabled && m.preferred.transport == t {
 		return m.failPath(m.preferred, cause, now)
 	}
 	return nil
