@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/net/ipv4"
 
@@ -134,6 +135,24 @@ func TestReadsMultipleMessagesInOneBatch(t *testing.T) {
 		p.Buffer.Release()
 	}
 	require.Equal(t, 2, bc.callCounter)
+}
+
+func TestReadBatchAfterTimeout(t *testing.T) {
+	server := listenUDP(t, "udp4", net.IPv4(127, 0, 0, 1))
+	client := listenUDP(t, "udp4", net.IPv4(127, 0, 0, 1))
+	if restore := EnableGRO(server); restore != nil {
+		defer restore()
+	}
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(-time.Second)))
+	_, err := server.ReadPacket()
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err = client.WritePacket([]byte("new"), server.LocalAddr(), nil, 0, protocol.ECNUnsupported)
+	require.NoError(t, err)
+	p, err := server.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, "new", string(p.Data))
+	p.Buffer.Release()
 }
 
 func TestWrapWithoutNetConn(t *testing.T) {
