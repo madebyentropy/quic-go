@@ -57,7 +57,7 @@ func TestMultipathReservedPathResetTokens(t *testing.T) {
 		require.True(t, m.statelessReset(token))
 	}
 	require.Equal(t, []protocol.StatelessResetToken{active, token}, added)
-	require.NoError(t, m.abandon(p.id, monotime.Now()))
+	require.NoError(t, m.abandon(p.id, 0, monotime.Now()))
 	require.False(t, m.statelessReset(token))
 	require.True(t, m.statelessReset(active))
 	require.Equal(t, []protocol.StatelessResetToken{token}, removed)

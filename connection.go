@@ -154,8 +154,13 @@ type Conn struct {
 	conn      sendConn
 	sendQueue sender
 
-	// lazily initialzed: most connections never migrate
+	// Ordinary QUIC only needs a path handle on inspection or migration.
+	migrationMu      sync.Mutex
+	currentMigration *Path
+
+	// lazily initialized: most connections never migrate
 	pathManager         *pathManager
+	mpKeys              *handshake.MultipathKeys
 	mp                  *multipath
 	selectedPath        atomic.Pointer[selectedPath]
 	largestRcvdAppData  protocol.PacketNumber
@@ -360,6 +365,9 @@ var newConnection = func(
 		RetrySourceConnectionID:   retrySrcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
+	if srcConnID.Len() > 0 && destConnID.Len() > 0 {
+		params.InitialMaxPathID = conf.initialMaxPathID()
+	}
 	if s.config.EnableDatagrams {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 	} else {
@@ -492,6 +500,7 @@ var newClientConnection = func(
 		ActiveConnectionIDLimit:   protocol.MaxActiveConnectionIDs,
 		InitialSourceConnectionID: srcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
+		InitialMaxPathID:          conf.initialMaxPathID(),
 	}
 	if s.config.EnableDatagrams {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
@@ -680,7 +689,12 @@ runLoop:
 		// Check for loss detection timeout.
 		// This could cause packets to be declared lost, and retransmissions to be enqueued.
 		now := monotime.Now()
-		if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
+		if c.mp != nil {
+			if err := c.mp.tick(now); err != nil {
+				c.setCloseError(&closeError{err: err})
+				break runLoop
+			}
+		} else if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
 			if err := c.sentPacketHandler.OnLossDetectionTimeout(now); err != nil {
 				c.setCloseError(&closeError{err: err})
 				break runLoop
@@ -711,10 +725,9 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
-				id, tr, ok := pm.ShouldSwitchPath()
-				if ok {
-					c.connIDManager.SwitchToPath(id)
-					c.switchToNewPath(tr, now)
+				if path := pm.takeSwitch(); path != nil {
+					c.connIDManager.SwitchToPath(path.id)
+					c.switchToNewPath(path, now)
 				}
 			}
 		}
@@ -782,11 +795,16 @@ func (c *Conn) ConnectionState() ConnectionState {
 	if p := c.peerParams.Load(); p != nil {
 		c.connState.SupportsDatagrams.Remote = p.MaxDatagramFrameSize > 0
 		c.connState.SupportsStreamResetPartialDelivery.Remote = p.EnableResetStreamAt
+		select {
+		case <-c.handshakeCompleteChan:
+			c.connState.Multipath = c.mp != nil
+		default:
+		}
 	}
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
 	c.connState.RequireStreamCreditRelease = c.config.RequireStreamCreditRelease
-	c.connState.GSO = c.conn.capabilities().GSO
+	c.connState.GSO = c.currentSendConn().capabilities().GSO
 	return c.connState
 }
 
@@ -913,11 +931,15 @@ func (c *Conn) maybeResetTimer() {
 		return
 	}
 
-	if t := c.receivedPacketHandler.GetAlarmTimeout(); !t.IsZero() && t.Before(deadline) {
-		deadline = t
-	}
-	if t := c.sentPacketHandler.GetLossDetectionTimeout(); !t.IsZero() && t.Before(deadline) {
-		deadline = t
+	if c.mp != nil {
+		deadline = c.mp.deadline(deadline)
+	} else {
+		if t := c.receivedPacketHandler.GetAlarmTimeout(); !t.IsZero() && t.Before(deadline) {
+			deadline = t
+		}
+		if t := c.sentPacketHandler.GetLossDetectionTimeout(); !t.IsZero() && t.Before(deadline) {
+			deadline = t
+		}
 	}
 	if c.blocked == blockModeCongestionLimited {
 		c.timer.Reset(monotime.Until(deadline))
@@ -938,7 +960,8 @@ func (c *Conn) idleTimeoutStartTime() monotime.Time {
 	return startTime
 }
 
-func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
+func (c *Conn) switchToNewPath(path *Path, now monotime.Time) {
+	tr := path.tr
 	// The connection is registered with the Transport, since it was probed before switching to it.
 	if h, ok := c.connIDGenerator.Handler((*packetHandlerMap)(tr)); ok {
 		if prev := c.receivedPackets.SwapActive(h); prev != h && c.qlogger != nil {
@@ -948,11 +971,12 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		}
 	}
 
+	c.freezeMigrationPath()
 	initialPacketSize := c.initialPathPacketSize()
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
-	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger) // TODO: find a better way
+	c.selectMigrationPath(path, newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger))
 	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
 		c.mtuDiscoverer.Start(now)
 	}
@@ -985,6 +1009,17 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	// During a 0-RTT connection, the client is only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveClient {
 		c.applyTransportParameters()
+	}
+	if c.mpKeys != nil {
+		local, peer := *c.config.initialMaxPathID(), *c.peerParams.Load().InitialMaxPathID
+		c.frameParser.EnableMultipath(local, peer)
+		c.mp = newMultipath(c, c.mpKeys, local, peer)
+		c.packer.(*packetPacker).acks = &pathAckSource{m: c.mp, path: c.mp.preferred}
+		if err := c.mp.provision(); err != nil {
+			return err
+		}
+	}
+	if c.perspective == protocol.PerspectiveClient {
 		return nil
 	}
 
@@ -1079,7 +1114,9 @@ func (c *Conn) handleOnePacket(
 	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
 	path pathID, // only for logging
 ) (wasProcessed bool, _ error) {
-	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
+	if c.mp == nil || wire.IsLongHeaderPacket(rp.data[0]) {
+		c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
+	}
 
 	if wire.IsVersionNegotiationPacket(rp.data) {
 		return false, c.handleVersionNegotiationPacket(rp)
@@ -1203,8 +1240,12 @@ func (c *Conn) handleShortHeaderPacket(
 	path pathID, // only for logging
 ) (wasProcessed bool, _ error) {
 	var wasQueued bool
+	var mp *mpPath
 
 	defer func() {
+		if mp != nil {
+			c.mp.receiving = nil
+		}
 		// Put back the packet buffer if the packet wasn't queued for later decryption.
 		if !wasQueued {
 			p.buffer.Decrement()
@@ -1226,7 +1267,23 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		return false, nil
 	}
-	pn, pnLen, keyPhase, data, err := c.unpacker.UnpackShortHeader(p.rcvTime, p.data)
+	u, received := c.unpacker, &c.receivedPacketHandler
+	if c.mp != nil {
+		mp = c.mp.incoming(destConnID)
+		if mp == nil || (mp.draining() && mp.unpacker == nil) {
+			return false, nil
+		}
+		// Only a client can initiate a new path or change its remote
+		// address. A server can observe a NAT rebind on any path ID.
+		if c.perspective == protocol.PerspectiveClient && (mp.route == nil || !addrsEqual(mp.route.remote, p.remoteAddr)) {
+			return false, nil
+		}
+		if mp.unpacker == nil {
+			c.mp.preparePackets(mp)
+		}
+		u, received = mp.unpacker, mp.received
+	}
+	pn, pnLen, keyPhase, data, err := u.UnpackShortHeader(p.rcvTime, p.data)
 	if err != nil {
 		// Stateless reset packets (see RFC 9000, section 10.3):
 		// * fill the entire UDP datagram (i.e. they cannot be part of a coalesced packet)
@@ -1235,21 +1292,23 @@ func (c *Conn) handleShortHeaderPacket(
 		// * are at least 21 bytes long
 		if !isCoalesced && len(p.data) >= protocol.MinReceivedStatelessResetSize && p.data[0]&0b11000000 == 0b01000000 {
 			token := protocol.StatelessResetToken(p.data[len(p.data)-16:])
-			if c.connIDManager.IsActiveStatelessResetToken(token) {
+			if (c.mp == nil && c.connIDManager.IsActiveStatelessResetToken(token)) || (c.mp != nil && c.mp.statelessReset(token)) {
 				return false, &StatelessResetError{}
 			}
 		}
 		wasQueued, err = c.handleUnpackError(err, p, qlog.PacketType1RTT, datagramPayloadChecksum)
 		return false, err
 	}
-	c.largestRcvdAppData = max(c.largestRcvdAppData, pn)
+	if mp == nil || mp.id == 0 {
+		c.largestRcvdAppData = max(c.largestRcvdAppData, pn)
+	}
 
 	if c.logger.Debug() {
 		c.logger.Debugf("<- Reading packet %d (%d bytes) for connection %s, 1-RTT", pn, p.Size(), destConnID)
 		wire.LogShortHeader(c.logger, destConnID, pn, pnLen, keyPhase)
 	}
 
-	if c.receivedPacketHandler.IsPotentiallyDuplicate(pn, protocol.PacketNumberSpaceAppData) {
+	if received.IsPotentiallyDuplicate(pn, protocol.PacketNumberSpaceAppData) {
 		c.logger.Debugf("Dropping (potentially) duplicate packet.")
 		if c.qlogger != nil {
 			c.qlogger.RecordEvent(qlog.PacketDropped{
@@ -1267,8 +1326,25 @@ func (c *Conn) handleShortHeaderPacket(
 
 	// Only the client can migrate between paths, so only the server receives packets from different addresses.
 	// The path is created before handling the frames, so that the packet can be logged with the path's tuple.
-	checkPath := c.perspective == protocol.PerspectiveServer && !addrsEqual(p.remoteAddr, c.RemoteAddr())
-	if checkPath {
+	if mp != nil {
+		c.mp.receiving = mp
+		if mp.id != 0 {
+			path = pathID(mp.id)
+		}
+		if mp.route == nil {
+			mp.startValidation(p.remoteAddr, p.info, p.rcvTime)
+		} else if !addrsEqual(mp.route.remote, p.remoteAddr) {
+			return false, nil
+		}
+		if !mp.validated {
+			mp.unvalidatedBytes += 3 * p.Size()
+		}
+		if !isCoalesced {
+			mp.sent.ReceivedBytes(p.Size(), p.rcvTime)
+		}
+	}
+	var candidate *Path
+	if mp == nil && c.perspective == protocol.PerspectiveServer && !addrsEqual(p.remoteAddr, c.conn.RemoteAddr()) {
 		if c.pathManager == nil {
 			c.pathManager = newPathManager(
 				c.connIDManager.GetConnIDForPath,
@@ -1276,11 +1352,15 @@ func (c *Conn) handleShortHeaderPacket(
 				c.logger,
 			)
 		}
-		if id, isNew, ok := c.pathManager.GetOrCreatePath(p.remoteAddr, p.rcvTime); ok {
-			path = id
-			if isNew && c.qlogger != nil {
-				c.qlogger.RecordEvent(tupleAssignedEvent(strconv.FormatInt(int64(id), 10), c.conn.LocalAddr(), p.remoteAddr))
+		if route, isNew := c.pathManager.GetOrCreatePath(p.remoteAddr, p.rcvTime); route != nil {
+			path = route.id
+			if isNew {
+				route.handle = c.newMigrationPath(p.remoteAddr)
+				if c.qlogger != nil {
+					c.qlogger.RecordEvent(tupleAssignedEvent(strconv.FormatInt(int64(path), 10), c.conn.LocalAddr(), p.remoteAddr))
+				}
 			}
+			candidate = route.handle
 		}
 	}
 
@@ -1313,15 +1393,25 @@ func (c *Conn) handleShortHeaderPacket(
 	if err != nil {
 		return false, err
 	}
-	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
-		if err := c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime); err != nil {
-			return true, err
+	if mp != nil {
+		if pathChallenge != nil && !mp.draining() {
+			mp.responses.queue(pathChallenge)
 		}
-	}
-
-	if !checkPath {
 		return true, nil
 	}
+	if path != activePathID && c.perspective == protocol.PerspectiveClient {
+		if h := c.pathManagerOutgoing.Load().pathForTuple(path); h != nil {
+			c.recordMigrationPacket(h, 0, p.Size())
+		}
+	}
+	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
+		return true, c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime)
+	}
+
+	if candidate == nil {
+		return true, nil
+	}
+	c.recordMigrationPacket(candidate, 0, p.Size())
 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
 	if len(frames) > 0 {
 		probe, buf, err := c.packer.PackPathProbePacket(destConnID, frames, c.version)
@@ -1331,6 +1421,7 @@ func (c *Conn) handleShortHeaderPacket(
 		c.logger.Debugf("sending path probe packet to %s", p.remoteAddr)
 		c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, datagramPayloadChecksum, strconv.FormatInt(int64(path), 10))
 		c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, p.rcvTime)
+		c.recordMigrationPacket(candidate, probe.Length, 0)
 		c.sendQueue.SendProbe(buf, p.remoteAddr, p.info)
 	}
 	// We only switch paths in response to the highest-numbered non-probing packet,
@@ -1347,6 +1438,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, err
 	}
 	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+	c.freezeMigrationPath()
 	initialPacketSize := c.initialPathPacketSize()
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
@@ -1355,6 +1447,7 @@ func (c *Conn) handleShortHeaderPacket(
 		c.mtuDiscoverer.Start(p.rcvTime)
 	}
 	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
+	c.selectMigrationPath(candidate, c.conn)
 	if c.qlogger != nil {
 		// the TupleID "" refers to the active path
 		c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
@@ -1878,8 +1971,12 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	if err != nil {
 		return false, nil, err
 	}
-	c.sentPacketHandler.ReceivedPacket(protocol.Encryption1RTT, rcvTime)
-	if err := c.receivedPacketHandler.ReceivedPacket(pn, ecn, protocol.Encryption1RTT, rcvTime, isAckEliciting); err != nil {
+	sent, received := c.sentPacketHandler, &c.receivedPacketHandler
+	if c.mp != nil && c.mp.receiving != nil {
+		sent, received = c.mp.receiving.sent, c.mp.receiving.received
+	}
+	sent.ReceivedPacket(protocol.Encryption1RTT, rcvTime)
+	if err := received.ReceivedPacket(pn, ecn, protocol.Encryption1RTT, rcvTime, isAckEliciting); err != nil {
 		return false, nil, err
 	}
 	return isNonProbing, pathChallenge, nil
@@ -2055,13 +2152,28 @@ func (c *Conn) handleFrame(
 	case *wire.PathChallengeFrame:
 		pathChallenge = frame
 	case *wire.PathResponseFrame:
-		err = c.handlePathResponseFrame(frame)
+		if c.mp != nil {
+			c.mp.validate(frame, rcvTime)
+		} else {
+			err = c.handlePathResponseFrame(frame)
+		}
+	case *wire.PathNewConnectionIDFrame, *wire.PathRetireConnectionIDFrame, *wire.PathStatusFrame, *wire.PathAbandonFrame,
+		*wire.PathsBlockedFrame, *wire.PathCIDsBlockedFrame, *wire.MaxPathIDFrame:
+		err = c.mp.handleControl(frame, destConnID, rcvTime)
 	case *wire.NewTokenFrame:
 		err = c.handleNewTokenFrame(frame)
 	case *wire.NewConnectionIDFrame:
-		err = c.connIDManager.Add(frame)
+		if c.mp != nil {
+			err = c.mp.handleControl(frame, destConnID, rcvTime)
+		} else {
+			err = c.connIDManager.Add(frame)
+		}
 	case *wire.RetireConnectionIDFrame:
-		err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
+		if c.mp != nil {
+			err = c.mp.handleControl(frame, destConnID, rcvTime)
+		} else {
+			err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
+		}
 	case *wire.HandshakeDoneFrame:
 		err = c.handleHandshakeDoneFrame(rcvTime)
 	default:
@@ -2140,6 +2252,7 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 			// It's advantageous to process ACK frames that might be serialized after the CRYPTO frame first.
 			c.handshakeComplete = true
 		case handshake.EventReceivedTransportParameters:
+			c.mpKeys = ev.Multipath
 			err = c.handleTransportParameters(ev.TransportParameters)
 		case handshake.EventRestoredTransportParameters:
 			c.restoreTransportParameters(ev.TransportParameters)
@@ -2183,7 +2296,7 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	// The Transport is unknown for the path that the connection was dialed on, and for closed paths.
 	// The PATH_RESPONSE is then sent on the active path, which violates RFC 9000, Section 8.2.2.
 	// TODO: drop the PATH_CHALLENGE once closing a path unregisters its pathReceiver.
-	tr, ok := c.getPathManager().Transport(path)
+	h, ok := c.getPathManager().Path(path)
 	if !ok {
 		c.queueControlFrame(resp)
 		return nil
@@ -2202,7 +2315,8 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	}
 	c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(path), 10))
 	c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-	tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+	c.recordMigrationPacket(h, probe.Length, 0)
+	h.tr.WriteTo(buf.Data, c.conn.RemoteAddr())
 	return nil
 }
 
@@ -2308,6 +2422,7 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	if path != nil {
 		if mtu := path.mtu.CurrentSize(); mtu != previousMTU {
 			path.sent.SetMaxDatagramSize(mtu)
+			path.updateInfo()
 			if path == c.mp.preferred {
 				c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(mtu)))
 			}
@@ -2698,17 +2813,19 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 func (c *Conn) sendPackets(now monotime.Time) error {
 	if c.perspective == protocol.PerspectiveClient && c.handshakeConfirmed {
 		if pm := c.pathManagerOutgoing.Load(); pm != nil {
-			connID, frame, tr, ok := pm.NextPathToProbe()
+			connID, frame, path, ok := pm.NextPathToProbe()
 			if ok {
 				probe, buf, err := c.packer.PackPathProbePacket(connID, []ackhandler.Frame{frame}, c.version)
 				if err != nil {
 					return err
 				}
-				c.logger.Debugf("sending path probe packet from %s", c.LocalAddr())
-				h, _ := c.connIDGenerator.Handler((*packetHandlerMap)(tr))
+				c.logger.Debugf("sending path probe packet from %s", path.LocalAddr())
+				h, _ := c.connIDGenerator.Handler((*packetHandlerMap)(path.tr))
+				path.migration.receiver = h
 				c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(h.id), 10))
 				c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-				tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+				c.recordMigrationPacket(path, probe.Length, 0)
+				path.tr.WriteTo(buf.Data, c.conn.RemoteAddr())
 				// There's (likely) more data to send. Loop around again.
 				c.scheduleSending()
 				return nil
@@ -3321,14 +3438,16 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 // LocalAddr returns the local address of the QUIC connection.
-func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
+func (c *Conn) LocalAddr() net.Addr {
+	return c.currentSendConn().LocalAddr()
+}
 
 // RemoteAddr returns the remote address of the QUIC connection.
 func (c *Conn) RemoteAddr() net.Addr {
 	if p := c.selectedPath.Load(); p != nil {
 		return p.remote
 	}
-	return c.conn.RemoteAddr()
+	return c.currentSendConn().RemoteAddr()
 }
 
 // getPathManager lazily initializes the Conn's pathManagerOutgoing.
@@ -3354,7 +3473,8 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 	return c.pathManagerOutgoing.Load()
 }
 
-// AddPath adds a path for connection migration.
+// AddPath adds a path to the current peer address. With multipath negotiated,
+// probing the new path leaves the old one available for use.
 // It fails until the handshake completes.
 func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if c.perspective == protocol.PerspectiveServer {
@@ -3365,13 +3485,19 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	default:
 		return nil, errors.New("cannot add path before handshake completion")
 	}
+	if c.mp != nil {
+		return c.AddPathTo(t, c.RemoteAddr())
+	}
+	if t == nil {
+		return nil, ErrMultipathNotNegotiated
+	}
 	if c.peerParams.Load().DisableActiveMigration {
 		return nil, errors.New("server disabled connection migration")
 	}
 	if err := t.init(false); err != nil {
 		return nil, err
 	}
-	return c.getPathManager().NewPath(
+	p := c.getPathManager().NewPath(
 		t,
 		200*time.Millisecond, // initial RTT estimate
 		// Called on the run loop every time a PATH_CHALLENGE is sent on the Transport.
@@ -3382,7 +3508,10 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 				c.qlogger.RecordEvent(tupleAssignedEvent(strconv.FormatInt(int64(id), 10), t.Conn.LocalAddr(), c.conn.RemoteAddr()))
 			}
 		},
-	), nil
+	)
+	p.remote = c.RemoteAddr()
+	p.migration = &migrationPath{conn: c, local: t.Conn.LocalAddr()}
+	return p, nil
 }
 
 // HandshakeComplete blocks until the handshake completes (or fails).
@@ -3420,9 +3549,9 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 	}
 }
 
+const maxShortHeaderOverhead = 1 /* type byte */ + 20 /* maximum connection ID length */ + 16 /* tag size */
+
 // estimateMaxPayloadSize estimates the maximum payload size for short header packets.
-// It is not very sophisticated: it just subtracts the size of header (assuming the maximum
-// connection ID length), and the size of the encryption tag.
 func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
-	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+	return mtu - maxShortHeaderOverhead
 }

@@ -120,6 +120,12 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 			f.Set(reflect.ValueOf(time.Second))
 		case "EnableDatagrams":
 			f.Set(reflect.ValueOf(true))
+		case "EnableMultipath":
+			f.SetBool(true)
+		case "InitialMaxPaths":
+			f.SetUint(3)
+		case "MaxPaths":
+			f.SetUint(32)
 		case "DisableVersionNegotiationPackets":
 			f.Set(reflect.ValueOf(true))
 		case "InitialPacketSize":

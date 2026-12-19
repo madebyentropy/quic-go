@@ -790,6 +790,14 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			return nil
 		}
 		config = populateConfig(conf)
+		if config.EnableMultipath || config.InitialMaxPaths != 0 || config.MaxPaths != 0 {
+			// Validate the populated copy: callbacks may share a Config.
+			if err := validateConfig(config); err != nil {
+				s.logger.Debugf("Rejecting invalid multipath configuration: %s", err)
+				s.refuseNewConn(p, hdr)
+				return nil
+			}
+		}
 	}
 
 	var conn *wrappedConn

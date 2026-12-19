@@ -190,6 +190,20 @@ type Config struct {
 	Allow0RTT bool
 	// Enable QUIC datagram support (RFC 9221).
 	EnableDatagrams bool
+	// EnableMultipath negotiates multipath QUIC (RFC 10069). If the peer
+	// doesn't opt in, the connection uses ordinary QUIC.
+	EnableMultipath bool
+	// InitialMaxPaths is the number of paths allowed at the handshake,
+	// including the original path. Zero defaults to two, or one if MaxPaths
+	// is one. The initial allowance must not exceed MaxPaths or 4096.
+	// Requires EnableMultipath.
+	InitialMaxPaths uint32
+	// MaxPaths limits the number of paths maintained at once, including
+	// the original path, unused slots and paths that are still draining.
+	// Zero defaults to nine. A larger limit allows growth on demand without
+	// reserving extra paths at the handshake. Both peers must allow a new path.
+	// Requires EnableMultipath.
+	MaxPaths uint32
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
@@ -211,6 +225,8 @@ type ClientInfo struct {
 
 // ConnectionState records basic details about a QUIC connection.
 type ConnectionState struct {
+	// Multipath reports whether both endpoints negotiated RFC 10069.
+	Multipath bool
 	// TLS contains information about the TLS connection state, incl. the tls.ConnectionState.
 	TLS tls.ConnectionState
 	// SupportsDatagrams indicates support for QUIC datagrams (RFC 9221).
