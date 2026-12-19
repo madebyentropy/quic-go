@@ -273,9 +273,10 @@ func testStreamCancellation(
 		}(str)
 	}
 
-	timeout := time.After(time.Second)
+	// Uncanceled streams may still be transferring data after the last
+	// AcceptUniStream. Use the same deadline for the entire exchange.
 	var clientErrs, serverErrs int
-	for range numStreams {
+	for i := range numStreams {
 		select {
 		case err := <-serverErrChan:
 			if err != nil {
@@ -292,8 +293,8 @@ func testStreamCancellation(
 				}
 				serverErrs++
 			}
-		case <-timeout:
-			t.Fatalf("timeout")
+		case <-ctx.Done():
+			t.Fatalf("received %d of %d server results: %v", i, numStreams, ctx.Err())
 		}
 		select {
 		case err := <-clientErrChan:
@@ -311,8 +312,8 @@ func testStreamCancellation(
 				}
 				clientErrs++
 			}
-		case <-timeout:
-			t.Fatalf("timeout")
+		case <-ctx.Done():
+			t.Fatalf("received %d of %d client results: %v", i, numStreams, ctx.Err())
 		}
 	}
 	assert.Equal(t, numCancellations, clientErrs, "client canceled streams")
