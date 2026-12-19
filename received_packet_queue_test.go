@@ -21,7 +21,7 @@ func TestReceivedPacketQueue(t *testing.T) {
 	}
 	requirePop := func(data string, path pathID) {
 		t.Helper()
-		p, id, ok := q.Pop()
+		p, id, ok := q.Pop(false)
 		require.True(t, ok)
 		require.Equal(t, data, string(p.data))
 		require.Equal(t, path, id)
@@ -72,7 +72,7 @@ func TestReceivedPacketQueueLimits(t *testing.T) {
 	q.SwapActive(h2)
 	var n int
 	for !q.Empty() {
-		q.Pop()
+		q.Pop(false)
 		n++
 	}
 	require.Equal(t, 2*protocol.MaxConnUnprocessedPackets, n)

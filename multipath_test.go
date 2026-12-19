@@ -3,6 +3,8 @@ package quic
 import (
 	"context"
 	"math"
+	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -11,10 +13,12 @@ import (
 	"github.com/madebyentropy/quic-go/internal/monotime"
 	"github.com/madebyentropy/quic-go/internal/protocol"
 	"github.com/madebyentropy/quic-go/internal/qerr"
+	"github.com/madebyentropy/quic-go/internal/udp"
 	"github.com/madebyentropy/quic-go/internal/utils"
 	"github.com/madebyentropy/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 func testMultipath(t *testing.T) *multipath {
@@ -249,4 +253,78 @@ func TestMultipathAckTurnsAcrossRetirement(t *testing.T) {
 		require.NotNil(t, ack)
 		require.Equal(t, want, ack.PathID)
 	}
+}
+
+func TestMultipathRebindingBudget(t *testing.T) {
+	m := testMultipath(t)
+	p := m.paths[0]
+	now := monotime.Now()
+	active := p.route
+	packet := receivedPacket{rcvTime: now, remoteAddr: &net.UDPAddr{Port: 4444}, data: make([]byte, 50)}
+	require.False(t, p.observeAddress(packet), "no spare CID")
+	require.NoError(t, m.addCID(0, &wire.NewConnectionIDFrame{
+		SequenceNumber: 1, ConnectionID: protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}))
+	require.True(t, p.observeAddress(packet))
+	a := p.migration
+	require.NotNil(t, a)
+	require.False(t, p.observeAddress(receivedPacket{remoteAddr: &net.UDPAddr{Port: 3333}, data: make([]byte, 1200)}))
+	require.Equal(t, protocol.ByteCount(150), a.budget)
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveServer)
+	p.packer = tp.packer
+	tp.packer.pnManager = p.sent
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(ctrl), nil).Times(2)
+	sender := NewMockSender(ctrl)
+	m.conn.sendQueue = sender
+	var sizes []int
+	sender.EXPECT().SendOnPath(gomock.Any(), a.route, uint16(0), protocol.ECNUnsupported).Do(
+		func(b *udp.PacketBuffer, _ *sendRoute, _ uint16, _ protocol.ECN) {
+			sizes = append(sizes, len(b.Data))
+			b.Release()
+		}).Times(2)
+	require.NoError(t, m.probeMigration(p, now))
+	require.Zero(t, a.budget)
+	now = a.probe.retry
+	require.NoError(t, m.probeMigration(p, now))
+	require.Equal(t, []int{150}, sizes)
+	small := &wire.PathResponseFrame{Data: a.probe.challenges[0]}
+	m.receiving = p
+	require.True(t, m.validate(small, now), "a matching response on the old tuple validates the challenged address")
+	require.False(t, a.validated)
+	m.rebinding = true
+	require.Same(t, active, p.route)
+	require.NoError(t, m.probeMigration(p, now))
+	require.Equal(t, []int{150, 1200}, sizes)
+	require.False(t, m.validate(small, now), "old response can't establish the MTU")
+	require.True(t, m.validate(&wire.PathResponseFrame{Data: a.probe.challenges[0]}, now))
+	require.True(t, a.validated)
+	require.NoError(t, m.finishReceive(p, 5, false, nil, now))
+	require.Same(t, active, p.route, "probing alone doesn't migrate the sender")
+	// Even a validated candidate can't use a CID retired by the peer.
+	require.NoError(t, m.addCID(0, &wire.NewConnectionIDFrame{
+		SequenceNumber: 2, RetirePriorTo: 2, ConnectionID: protocol.ParseConnectionID([]byte{5, 6, 7, 8}),
+	}))
+	require.True(t, a.route.retired.Load())
+	require.Nil(t, p.migration)
+	require.NoError(t, m.finishReceive(p, 6, true, &wire.PathChallengeFrame{}, now))
+	require.True(t, active.retired.Load())
+	require.Equal(t, active.remote, p.route.remote)
+	require.False(t, p.route.retired.Load())
+}
+
+func TestMultipathPeerAddressPolicy(t *testing.T) {
+	m := testMultipath(t)
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer socket.Close()
+	m.original = &Transport{Conn: socket}
+	pref := &wire.PreferredAddress{IPv4: netip.MustParseAddrPort("192.0.2.2:443"), IPv6: netip.MustParseAddrPort("[2001:db8::1]:443")}
+	m.conn.peerParams.Store(&wire.TransportParameters{PreferredAddress: pref, DisableActiveMigration: true})
+	for _, addr := range []netip.AddrPort{pref.IPv4, pref.IPv6} {
+		_, err := m.conn.AddPathTo(nil, net.UDPAddrFromAddrPort(addr))
+		require.ErrorContains(t, err, "path 0 migration")
+	}
+	_, err = m.conn.AddPath(nil)
+	require.ErrorContains(t, err, "handshake address")
 }

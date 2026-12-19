@@ -59,13 +59,13 @@ const activePathID pathID = -2
 
 // Pop returns the next packet, and the ID of the path it was received on.
 // The ID is activePathID for packets received on the active path.
-// Packets in the side queue are returned first:
-// When switching paths, the packets received on the old path are moved to the side queue.
-func (q *receivedPacketQueue) Pop() (_ receivedPacket, path pathID, ok bool) {
+// Unless preferMain is set, drain the side queue first. When switching
+// paths, the packets received on the old path are moved to the side queue.
+func (q *receivedPacketQueue) Pop(preferMain bool) (_ receivedPacket, path pathID, ok bool) {
 	q.mx.Lock()
 	defer q.mx.Unlock()
 
-	if !q.side.Empty() {
+	if !q.side.Empty() && (!preferMain || q.main.Empty()) {
 		p := q.side.PopFront()
 		if p.source == q.active {
 			return p.receivedPacket, activePathID, true

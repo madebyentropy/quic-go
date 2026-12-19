@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -36,6 +37,28 @@ func TestSendQueueSkipsRetiredRoutes(t *testing.T) {
 	c.EXPECT().WriteOnRoute([]byte("new"), next, uint16(0), protocol.ECNNon)
 	go q.Run()
 	q.Close()
+}
+
+func TestSendQueueIsolatesSocketFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	one, two := NewMockSendConn(ctrl), NewMockSendConn(ctrl)
+	q := newSendQueue(one)
+	notified := make(chan struct{}, 1)
+	broken := &sendRoute{writer: one, wake: func() { notified <- struct{}{} }}
+	healthy := &sendRoute{writer: two}
+	cause := errors.New("interface lost")
+	one.EXPECT().WriteOnRoute([]byte("one"), broken, uint16(0), protocol.ECNUnsupported).Return(cause)
+	two.EXPECT().WriteOnRoute([]byte("two"), healthy, uint16(0), protocol.ECNUnsupported)
+	q.SendOnPath(getPacketWithContents([]byte("one")), broken, 0, protocol.ECNUnsupported)
+	q.SendOnPath(getPacketWithContents([]byte("skip")), broken, 0, protocol.ECNUnsupported)
+	q.SendOnPath(getPacketWithContents([]byte("two")), healthy, 0, protocol.ECNUnsupported)
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	q.Close()
+	require.NoError(t, <-done)
+	require.Len(t, notified, 1)
+	require.NotNil(t, broken.writeErr.Load())
+	require.ErrorIs(t, *broken.writeErr.Load(), cause)
 }
 
 func TestSendQueueSendOnePacket(t *testing.T) {

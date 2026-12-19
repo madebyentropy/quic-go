@@ -25,6 +25,8 @@ const (
 )
 
 type pathRequest struct {
+	lost   *Transport
+	cause  error
 	handle *Path
 	op     pathOperation
 	ctx    context.Context
@@ -46,6 +48,18 @@ func (p *Path) request(ctx context.Context, op pathOperation) error {
 	// consumed identity before Probe returns to the caller.
 	stop := context.AfterFunc(ctx, c.scheduleSending)
 	defer stop()
+	if op == probePath && p.tr != nil {
+		// Until a CID is bound, transportClosed has no receiver to
+		// notify. Wake the connection loop if the listener exits first.
+		select {
+		case <-p.tr.listening:
+			c.scheduleSending()
+		case <-c.ctx.Done():
+			return context.Cause(c.ctx)
+		case err := <-r.result:
+			return err
+		}
+	}
 	select {
 	case <-c.ctx.Done():
 		return context.Cause(c.ctx)
@@ -103,7 +117,13 @@ func (m *multipath) request(r *pathRequest, now monotime.Time) (pending bool, er
 func (m *multipath) handleRequests(now monotime.Time) error {
 	select {
 	case r := <-m.requests:
-		if pending, err := m.request(r, now); !pending {
+		if r.lost != nil {
+			err := m.removeTransport(r.lost, r.cause, now)
+			r.result <- err
+			if err != nil {
+				return err
+			}
+		} else if pending, err := m.request(r, now); !pending {
 			r.result <- err
 		}
 	default:
@@ -123,6 +143,13 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 			r.result <- ErrPathNotValidated
 			continue
 		}
+		h.tr.mutex.Lock()
+		err := h.tr.closeErr
+		h.tr.mutex.Unlock()
+		if err != nil {
+			r.result <- err
+			continue
+		}
 		var next *mpPath
 		if m.conn.handshakeConfirmed {
 			var err error
@@ -140,13 +167,37 @@ func (m *multipath) handleRequests(now monotime.Time) error {
 			continue
 		}
 		next.handle, next.opened = h, r
+		if err := m.bind(next, h.tr); err != nil {
+			next.finishOpen(err)
+			if err := m.abandon(next.id, 0x3e76, now); err != nil {
+				return err
+			}
+			continue
+		}
 		m.preparePackets(next)
 		next.startValidation(h.remote, udp.PacketInfo{}, now)
+		next.route.wake = m.conn.scheduleSending
 		next.updateInfo()
 	}
 	clear(m.waiting[len(waiting):])
 	m.waiting = waiting
 	for _, p := range m.paths {
+		if p.draining() {
+			continue
+		}
+		if p.route != nil {
+			if cause := p.route.writeErr.Load(); cause != nil {
+				if err := m.failPath(p, *cause, now); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if candidate := p.migration; candidate != nil && (candidate.route.writeErr.Load() != nil || !now.Before(candidate.probe.expires)) {
+			candidate.route.retired.Store(true)
+			p.dest.RetireConnIDForPath(migrationCID)
+			p.migration = nil
+		}
 		if p.probe == nil {
 			continue
 		}
@@ -191,6 +242,7 @@ type pathValidation struct {
 
 func (p *mpPath) startValidation(remote net.Addr, info udp.PacketInfo, now monotime.Time) {
 	p.route = newSendRoute(remote, info)
+	p.route.writer = p.writer
 	p.probe = &pathValidation{retry: now, expires: now.Add(3 * max(p.rtt.PTO(true), time.Second))}
 }
 
@@ -206,25 +258,31 @@ func (m *multipath) validate(f *wire.PathResponseFrame, now monotime.Time) bool 
 	if p == nil || p.draining() {
 		return false
 	}
-	if p.probe.match(f, now) < 0 || p.opened != nil && p.opened.ctx.Err() != nil {
+	// NAT can change the return tuple. The challenge identifies the
+	// address being validated (RFC 9000 Section 8.2.3).
+	if p.migration != nil && p.migration.validate(f, now) {
+		return true
+	}
+	if m.rebinding || p.probe.match(f, now) < 0 || p.opened != nil && p.opened.ctx.Err() != nil {
 		return false
 	}
 	p.probe = nil
 	p.validated = true
+	p.issueToken = m.conn.perspective == protocol.PerspectiveServer
 	if p.handle == nil {
 		p.handle = &Path{mp: m}
 	}
 	p.updateInfo()
 	m.publish()
 	p.finishOpen(nil)
-	if !m.conn.config.DisablePathMTUDiscovery && m.conn.conn.capabilities().DF {
+	if !m.conn.config.DisablePathMTUDiscovery && p.writer.capabilities().DF {
 		p.mtu.Start(now)
 	}
 	return true
 }
 
 func (p *mpPath) canProbe(c *Conn) bool {
-	return !p.draining() && p.dest != nil && (p.validated || c.perspective == protocol.PerspectiveClient || p.unvalidatedBytes >= protocol.MinInitialPacketSize)
+	return !p.draining() && !p.cidBlocked && p.dest != nil && (p.validated || c.perspective == protocol.PerspectiveClient || p.unvalidatedBytes >= protocol.MinInitialPacketSize)
 }
 
 // Keep challenges on their original route, with the same queue limit as

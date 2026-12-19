@@ -2,12 +2,17 @@ package self_test
 
 import (
 	"context"
+	"crypto/rand"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/madebyentropy/quic-go"
+	"github.com/madebyentropy/quic-go/internal/wire"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -203,4 +208,182 @@ func TestMultipathCancelAndReplaceOnSameTuple(t *testing.T) {
 	data, err := io.ReadAll(in)
 	require.NoError(t, err)
 	require.Equal(t, "replacement", string(data))
+}
+
+// The client always sees the same address. The server sees a port change
+// and can only deliver its reply after validating the new address.
+func TestMultipathRebinding(t *testing.T) {
+	t.Run("initial path", func(t *testing.T) { testMultipathRebinding(t, true, false) })
+	t.Run("before confirmation", func(t *testing.T) { testMultipathRebinding(t, true, true) })
+	t.Run("additional path", func(t *testing.T) { testMultipathRebinding(t, false, false) })
+}
+
+func testMultipathRebinding(t *testing.T, initial, loseHandshakeDone bool) {
+	local, remote := newUDPConnLocalhost(t), newUDPConnLocalhost(t)
+	front, before, after := newUDPConnLocalhost(t), newUDPConnLocalhost(t), newUDPConnLocalhost(t)
+	var current atomic.Pointer[net.UDPConn]
+	current.Store(before)
+	var wg sync.WaitGroup
+	var returned atomic.Int64
+	for _, socket := range []*net.UDPConn{front, before, after} {
+		wg.Go(func() {
+			b := make([]byte, 65535)
+			for {
+				n, _, err := socket.ReadFromUDP(b)
+				if err != nil {
+					return
+				}
+				if socket == front {
+					_, err = current.Load().WriteTo(b[:n], remote.LocalAddr())
+				} else if socket == current.Load() {
+					// The NAT mapping can expire after the client sends
+					// Finished, before it receives HANDSHAKE_DONE.
+					if loseHandshakeDone && socket == before && !wire.IsLongHeaderPacket(b[0]) {
+						continue
+					}
+					if socket == after {
+						returned.Add(int64(n))
+					}
+					_, err = front.WriteTo(b[:n], local.LocalAddr())
+				}
+				if err != nil {
+					return
+				}
+			}
+		})
+	}
+	t.Cleanup(func() {
+		front.Close()
+		before.Close()
+		after.Close()
+		wg.Wait()
+	})
+	dest := remote.LocalAddr()
+	if initial {
+		dest = front.LocalAddr()
+	}
+	ctx, client, server := multipathPair(t, local, remote, dest)
+	if !initial {
+		primary := client.CurrentPath()
+		path, err := client.AddPathTo(nil, front.LocalAddr())
+		require.NoError(t, err)
+		require.NoError(t, path.Probe(ctx))
+		require.NoError(t, path.Switch())
+		require.Eventually(t, func() bool { return len(server.Paths()) == 2 }, time.Second, time.Millisecond)
+		require.NoError(t, server.Paths()[1].Switch())
+		require.NoError(t, primary.Close())
+	}
+	selected := server.CurrentPath()
+	out, err := client.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	deadline, _ := ctx.Deadline()
+	require.NoError(t, out.SetDeadline(deadline))
+	_, err = out.Write([]byte("first"))
+	require.NoError(t, err)
+	in, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, in.SetDeadline(deadline))
+	var prefix [5]byte
+	_, err = io.ReadFull(in, prefix[:])
+	require.NoError(t, err)
+	require.Equal(t, "first", string(prefix[:]))
+	current.Store(after)
+	_, err = out.Write([]byte("more"))
+	require.NoError(t, err)
+	require.NoError(t, out.Close())
+	data, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.Equal(t, "more", string(data))
+	reply := make([]byte, 32<<10)
+	rand.Read(reply)
+	_, err = in.Write(reply)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	got, err := io.ReadAll(out)
+	require.NoError(t, err)
+	require.Equal(t, reply, got)
+	require.Greater(t, returned.Load(), int64(len(reply)))
+	require.Same(t, selected, server.CurrentPath())
+	require.Equal(t, after.LocalAddr().String(), selected.RemoteAddr().String())
+	require.Equal(t, after.LocalAddr().String(), server.RemoteAddr().String())
+	require.Equal(t, front.LocalAddr().String(), client.RemoteAddr().String())
+	require.NotZero(t, server.ConnectionStats().CongestionWindow)
+}
+
+func TestMultipathTransportClose(t *testing.T) {
+	for _, original := range []bool{true, false} {
+		name := "additional"
+		if original {
+			name = "original"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			cfg := getQuicConfig(&quic.Config{EnableMultipath: true, Versions: []quic.Version{version}})
+			l, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), cfg)
+			require.NoError(t, err)
+			defer l.Close()
+			one := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+			defer one.Close()
+			// The second transport doesn't support OOB or ECN.
+			two := &quic.Transport{Conn: struct{ net.PacketConn }{newUDPConnLocalhost(t)}}
+			defer two.Close()
+			client, err := one.Dial(ctx, l.Addr(), getTLSClientConfig(), cfg)
+			require.NoError(t, err)
+			defer client.CloseWithError(0, "")
+			server, err := l.Accept(ctx)
+			require.NoError(t, err)
+			defer server.CloseWithError(0, "")
+			first := client.CurrentPath()
+			second, err := client.AddPath(two)
+			require.NoError(t, err)
+			require.NoError(t, second.Probe(ctx))
+			require.Eventually(t, func() bool { return len(server.Paths()) == 2 }, time.Second, time.Millisecond)
+			require.Equal(t, two.Conn.LocalAddr().String(), server.Paths()[1].RemoteAddr().String())
+			require.Equal(t, two.Conn.LocalAddr().String(), second.LocalAddr().String())
+			lost, survivor := two, first
+			if original {
+				lost, survivor = one, second
+			} else {
+				require.NoError(t, second.Switch())
+			}
+			out, err := client.OpenStreamSync(ctx)
+			require.NoError(t, err)
+			d, _ := ctx.Deadline()
+			require.NoError(t, out.SetDeadline(d))
+			_, err = out.Write([]byte("a"))
+			require.NoError(t, err)
+			in, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, in.SetDeadline(d))
+			var firstByte [1]byte
+			_, err = io.ReadFull(in, firstByte[:])
+			require.NoError(t, err)
+			require.Equal(t, "a", string(firstByte[:]))
+			require.NoError(t, lost.Close())
+			require.Same(t, survivor, client.CurrentPath())
+			require.Equal(t, survivor.LocalAddr().String(), client.LocalAddr().String())
+			require.Len(t, client.Paths(), 1)
+			_, err = out.Write([]byte("b"))
+			require.NoError(t, err)
+			require.NoError(t, out.Close())
+			b, err := io.ReadAll(in)
+			require.NoError(t, err)
+			require.Equal(t, "b", string(b))
+			require.Eventually(t, func() bool { return len(server.Paths()) == 1 }, time.Second, time.Millisecond)
+			_, err = in.Write([]byte("ab"))
+			require.NoError(t, err)
+			require.NoError(t, in.Close())
+			reply, err := io.ReadAll(out)
+			require.NoError(t, err)
+			require.Equal(t, "ab", string(reply))
+			// The caller still owns the socket, and a closed transport
+			// cannot be reattached to this connection.
+			require.NoError(t, lost.Conn.SetDeadline(time.Time{}))
+			path, err := client.AddPath(lost)
+			require.NoError(t, err)
+			require.ErrorIs(t, path.Probe(ctx), quic.ErrTransportClosed)
+			require.Same(t, survivor, client.CurrentPath())
+		})
+	}
 }

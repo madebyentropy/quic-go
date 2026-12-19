@@ -7,6 +7,7 @@ import (
 	"github.com/madebyentropy/quic-go/internal/protocol"
 	"github.com/madebyentropy/quic-go/internal/wire"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,4 +62,38 @@ func TestMultipathReservedPathResetTokens(t *testing.T) {
 	require.False(t, m.statelessReset(token))
 	require.True(t, m.statelessReset(active))
 	require.Equal(t, []protocol.StatelessResetToken{token}, removed)
+}
+
+func TestMultipathRebindingResetToken(t *testing.T) {
+	m, peer, _ := testValidationPeer(t, true)
+	d := m.preferred.dest
+	token := protocol.StatelessResetToken{42}
+	d.queue[0].StatelessResetToken = token
+	var added, removed []protocol.StatelessResetToken
+	d.addStatelessResetToken = func(t protocol.StatelessResetToken) { added = append(added, t) }
+	d.removeStatelessResetToken = func(t protocol.StatelessResetToken) { removed = append(removed, t) }
+
+	// The receiver can process a batch from the new port before the first probe.
+	now := monotime.Now()
+	for i := range 2 {
+		receiveValidationPacket(t, m, peer, protocol.PacketNumber(i), &wire.PathChallengeFrame{Data: [8]byte{byte(i)}}, now)
+		assert.False(t, m.statelessReset(token))
+		assert.Empty(t, added)
+	}
+	for range 2 {
+		require.NoError(t, m.sendProbesAndAcks(now))
+		require.True(t, m.statelessReset(token))
+		require.Equal(t, []protocol.StatelessResetToken{token}, added)
+	}
+	d.RetireConnIDForPath(migrationCID)
+	require.False(t, m.statelessReset(token))
+	require.Equal(t, []protocol.StatelessResetToken{token}, removed)
+
+	// Retire Prior To can also cancel a reservation before the sender runs.
+	m, offer := testSelectedRebindingPath(t)
+	m.preferred.dest.removeStatelessResetToken = func(token protocol.StatelessResetToken) {
+		require.NotEqual(t, protocol.StatelessResetToken{3}, token)
+	}
+	offer(4, 4)
+	require.Nil(t, m.paths[1].migration)
 }
