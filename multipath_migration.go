@@ -103,6 +103,7 @@ func (m *multipath) updateCIDAvailability(p *mpPath) {
 	}
 	p.cidBlocked = blocked
 	if blocked {
+		m.clearFailure(p)
 		d.removeActiveResetToken()
 		m.conn.queueControlFrame(&wire.PathRetireConnectionIDFrame{PathID: p.id, SequenceNumber: d.activeSequenceNumber})
 	}
@@ -214,6 +215,7 @@ func (m *multipath) finishReceive(p *mpPath, pn protocol.PacketNumber, nonProbin
 	p.dest.SwitchToPath(migrationCID)
 	p.route, p.responses, p.migration = a.route, a.responses, nil
 	m.updateCIDAvailability(p)
+	m.clearFailure(p)
 	p.probe = nil
 	size := min(c.initialPathPacketSize(), c.maxMTU())
 	p.sent.MigratedPath(now, size)

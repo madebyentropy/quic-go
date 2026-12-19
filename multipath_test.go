@@ -167,6 +167,48 @@ func TestMultipathCancellationWinsBeforeResponse(t *testing.T) {
 	require.False(t, p.validated)
 }
 
+func TestMultipathUnusedPathRecoveryState(t *testing.T) {
+	m := testMultipath(t)
+	m.conn.perspective = protocol.PerspectiveServer
+	p := m.paths[1]
+	cid := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6})
+	p.src = &connIDGenerator{activeSrcConnIDs: map[uint64]protocol.ConnectionID{0: cid}}
+	// A correctly addressed packet without valid keys doesn't start
+	// recovery. Abandonment can then overtake the first valid packet.
+	receive := func() {
+		rp := receivedPacket{buffer: udp.GetPacketBuffer(), data: append([]byte{0x40}, cid.Bytes()...), rcvTime: monotime.Now()}
+		ok, err := m.conn.handleOnePacket(rp, 0, activePathID)
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Nil(t, p.sent)
+		require.Nil(t, p.received)
+		require.Nil(t, p.route)
+	}
+	receive()
+	require.NoError(t, m.abandon(p.id, 0, monotime.Now()))
+	receive()
+}
+
+func TestMultipathAbandonDoesNotExtendValidation(t *testing.T) {
+	m := testMultipath(t)
+	m.conn.perspective = protocol.PerspectiveServer
+	now := monotime.Now()
+	p := m.paths[1]
+	p.rtt = utils.NewRTTStats()
+	p.mtu = newMTUDiscoverer(p.rtt, 1200, 1400, nil)
+	p.startValidation(m.preferred.route.remote, udp.PacketInfo{}, now)
+	deadline := p.probe.expires
+	m.receiving = p
+	require.NoError(t, m.handleControl(&wire.PathAbandonFrame{PathID: 0}, protocol.ConnectionID{}, deadline.Add(-time.Millisecond)))
+	m.receiving = nil
+	require.True(t, m.paths[0].draining())
+	require.False(t, p.usable())
+	require.Equal(t, deadline, p.probe.expires)
+	var te *qerr.TransportError
+	require.ErrorAs(t, m.handleRequests(deadline), &te)
+	require.Equal(t, qerr.NoViablePathError, te.ErrorCode)
+}
+
 func TestMultipathIndependentPreferences(t *testing.T) {
 	m := testMultipath(t)
 	p := m.paths[0]
@@ -184,12 +226,44 @@ func TestMultipathIndependentPreferences(t *testing.T) {
 	require.False(t, m.statelessReset(protocol.StatelessResetToken{77}))
 }
 
+func TestMultipathSupersededControlLoss(t *testing.T) {
+	m := testMultipath(t)
+	p := m.preferred
+	q := m.conn.retransmissionQueue
+	lost := q.AckHandler(protocol.Encryption1RTT).OnLost
+	require.NoError(t, m.advertise(p, true))
+	first := p.advertised
+	require.NoError(t, m.grant())
+	frames, _ := m.conn.framer.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 2)
+	for _, f := range frames {
+		lost(f.Frame)
+	}
+	require.NoError(t, m.advertise(p, false))
+	require.NoError(t, m.grant())
+	require.NotSame(t, first, p.advertised)
+	frames, _ = m.conn.framer.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 2)
+	for _, f := range frames {
+		lost(f.Frame)
+	}
+	abandon := &wire.PathAbandonFrame{PathID: 42}
+	lost(abandon)
+	var retry []wire.Frame
+	for q.HasData(protocol.Encryption1RTT) {
+		f := q.GetFrame(protocol.Encryption1RTT, 1200, protocol.Version1)
+		require.NotNil(t, f)
+		retry = append(retry, f)
+	}
+	require.ElementsMatch(t, []wire.Frame{p.advertised, &wire.MaxPathIDFrame{MaxPathID: m.localMax}, abandon}, retry)
+}
+
 func TestMultipathRetainsExpiredCounters(t *testing.T) {
 	m := testMultipath(t)
 	p := m.paths[1]
 	p.src = &connIDGenerator{}
 	p.rtt = utils.NewRTTStats()
-	m.preparePackets(p)
+	m.preparePackets(p, m.newUnpacker(p.id))
 	now := monotime.Now()
 	m.paths[0].sent.ReceivedBytes(1700, now)
 	p.sent.ReceivedBytes(1200, now)
@@ -327,4 +401,39 @@ func TestMultipathPeerAddressPolicy(t *testing.T) {
 	}
 	_, err = m.conn.AddPath(nil)
 	require.ErrorContains(t, err, "handshake address")
+}
+
+func TestMultipathRecoveryNeedsFreshRoundTrip(t *testing.T) {
+	m := testMultipath(t)
+	now := monotime.Now()
+	primary, backup := m.paths[0], m.paths[1]
+	backup.validated, backup.rtt = true, utils.NewRTTStats()
+	backup.route = &sendRoute{remote: &net.UDPAddr{Port: 4444}}
+	backup.mtu = newMTUDiscoverer(backup.rtt, 1200, 1400, nil)
+	challenge := func() *wire.PathResponseFrame {
+		m.checkAlternatives(primary, now)
+		frames := backup.probe.frames(nil, now, time.Millisecond)
+		return &wire.PathResponseFrame{Data: frames[0].Frame.(*wire.PathChallengeFrame).Data}
+	}
+	old := challenge()
+	m.receiving = primary
+	require.False(t, m.validate(old, now), "wrong path")
+	m.receiving = backup
+	m.clearFailure(primary) // intervening progress cancels the outstanding check
+	require.False(t, m.validate(old, now))
+	late := challenge()
+	now = backup.probe.expires
+	require.False(t, m.validate(late, now))
+	require.NoError(t, m.handleRequests(now))
+	require.True(t, backup.usable())
+	require.Nil(t, primary.failure.confirmed)
+	fresh := challenge()
+	require.False(t, m.validate(late, now))
+	require.True(t, m.validate(fresh, now))
+	require.False(t, m.validate(fresh, now))
+	require.NoError(t, m.tick(now))
+	require.Same(t, backup, m.preferred)
+	require.True(t, primary.draining())
+	require.True(t, primary.route.retired.Load())
+	require.True(t, backup.usable())
 }
