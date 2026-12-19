@@ -29,9 +29,13 @@ type gapPos struct {
 	Index int
 }
 
+// Keep the owner instead of allocating a bound method for each STREAM
+// frame. CRYPTO data and copied fragments have no owner.
+type frameOwner interface{ PutBack() }
+
 type frameSorterEntry struct {
-	Data   []byte
-	DoneCb func()
+	Data  []byte
+	Owner frameOwner
 }
 
 // frameSorter reassembles STREAM frame data that arrives out of order.
@@ -61,18 +65,18 @@ func newFrameSorter() *frameSorter {
 	}
 }
 
-func (s *frameSorter) Push(data []byte, offset protocol.ByteCount, doneCb func()) error {
-	err := s.push(data, offset, doneCb)
+func (s *frameSorter) Push(data []byte, offset protocol.ByteCount, owner frameOwner) error {
+	err := s.push(data, offset, owner)
 	if err == errDuplicateStreamData {
-		if doneCb != nil {
-			doneCb()
+		if owner != nil {
+			owner.PutBack()
 		}
 		return nil
 	}
 	return err
 }
 
-func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()) error {
+func (s *frameSorter) push(data []byte, offset protocol.ByteCount, owner frameOwner) error {
 	if len(data) == 0 {
 		return errDuplicateStreamData
 	}
@@ -109,8 +113,8 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 			delete(s.queue, pos)
 			pos += oldEntryLen
 			hasReplacedAtLeastOne = true
-			if oldEntry.DoneCb != nil {
-				oldEntry.DoneCb()
+			if oldEntry.Owner != nil {
+				oldEntry.Owner.PutBack()
 			}
 		} else {
 			if !hasReplacedAtLeastOne {
@@ -176,9 +180,9 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		newData := make([]byte, len(data))
 		copy(newData, data)
 		data = newData
-		if doneCb != nil {
-			doneCb()
-			doneCb = nil
+		if owner != nil {
+			owner.PutBack()
+			owner = nil
 		}
 	}
 
@@ -186,7 +190,7 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		return errors.New("too many gaps in received data")
 	}
 
-	s.queue[start] = frameSorterEntry{Data: data, DoneCb: doneCb}
+	s.queue[start] = frameSorterEntry{Data: data, Owner: owner}
 	return nil
 }
 
@@ -299,14 +303,14 @@ func (s *frameSorter) deleteConsecutive(pos protocol.ByteCount) {
 		}
 		oldEntryLen := protocol.ByteCount(len(oldEntry.Data))
 		delete(s.queue, pos)
-		if oldEntry.DoneCb != nil {
-			oldEntry.DoneCb()
+		if oldEntry.Owner != nil {
+			oldEntry.Owner.PutBack()
 		}
 		pos += oldEntryLen
 	}
 }
 
-func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
+func (s *frameSorter) Pop() (protocol.ByteCount, []byte, frameOwner) {
 	entry, ok := s.queue[s.readPos]
 	if !ok {
 		return s.readPos, nil, nil
@@ -317,7 +321,7 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
 	if s.gaps[0][0].End <= s.readPos {
 		panic("frame sorter BUG: read position higher than a gap")
 	}
-	return offset, entry.Data, entry.DoneCb
+	return offset, entry.Data, entry.Owner
 }
 
 // ReadPos returns the offset of the next byte that will be popped.
